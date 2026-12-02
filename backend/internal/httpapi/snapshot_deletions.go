@@ -104,7 +104,9 @@ func (m *snapshotDeletions) start(parent context.Context, repositoryID, repo str
 			return
 		}
 		update("pruning", true, "")
-		if err := m.run(ctx, repo, env, []string{"prune"}); err != nil {
+		// Manual deletion is an explicit request to reclaim space. restic's default
+		// --max-unused 5% keeps partly used packs, so repack them all instead.
+		if err := m.run(ctx, repo, env, []string{"prune", "--max-unused", "0"}); err != nil {
 			update("failed", true, "快照已删除，但空间清理失败；请检查仓库锁并补跑 prune。")
 			return
 		}

@@ -44,7 +44,7 @@ func TestBatchDeletionRunsOneForgetAndOnePruneAfterRequestCancellation(t *testin
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	want := [][]string{{"forget", strings.Repeat("a", 64), strings.Repeat("b", 64)}, {"prune"}}
+	want := [][]string{{"forget", strings.Repeat("a", 64), strings.Repeat("b", 64)}, {"prune", "--max-unused", "0"}}
 	if !reflect.DeepEqual(calls, want) {
 		t.Fatalf("calls=%q, want=%q", calls, want)
 	}
