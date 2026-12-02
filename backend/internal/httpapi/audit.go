@@ -21,7 +21,7 @@ const (
 
 // Use registered route patterns, never raw paths, queries, headers or errors.
 func accessLog(p gin.LogFormatterParams) string {
-	return fmt.Sprintf("[GIN] %s | %3d | %13v | %s | %s %q\n", p.TimeStamp.Format(time.RFC3339), p.StatusCode, p.Latency, p.ClientIP, p.Method, p.Keys["audit_route"])
+	return fmt.Sprintf("[GIN] %s | %3d | %13v | %s | %s %q\n", p.TimeStamp.Format(time.RFC3339), p.StatusCode, p.Latency, p.Keys["client_ip"], p.Method, p.Keys["audit_route"])
 }
 
 func recoverRequest(c *gin.Context, _ any) {
@@ -45,6 +45,12 @@ var auditedRoutes = map[string]auditedRoute{
 	"POST /snapshots/delete":              {"snapshot", "delete_snapshots"},
 	"DELETE /snapshots/:id":               {"snapshot", "delete_snapshots"},
 	"POST /scripts/generate":              {"script", "generate_script"},
+	"POST /scripts":                       {"script", "generate_script"},
+	"PUT /scripts/:id":                    {"script", "regenerate_script"},
+	"PUT /scripts/:id/file":               {"script", "edit_script_file"},
+	"DELETE /scripts/:id":                 {"script", "delete_script"},
+	"DELETE /scripts":                     {"script", "clear_scripts"},
+	"POST /scripts/migrate":               {"script", "migrate_browser_scripts"},
 	"GET /notifications":                  {"notification", "list_notifications"},
 	"POST /notifications":                 {"notification", "create_notification"},
 	"PUT /notifications/:id":              {"notification", "update_notification"},
@@ -61,6 +67,7 @@ var auditedRoutes = map[string]auditedRoute{
 
 func (s server) auditFailures(c *gin.Context) {
 	c.Set("audit_route", c.FullPath())
+	c.Set("client_ip", clientIP(c))
 	c.Next()
 	status := c.Writer.Status()
 	code := c.GetString(auditErrorCode)
@@ -85,7 +92,7 @@ func (s server) auditFailures(c *gin.Context) {
 		fields = append(fields, "id", id, "name", c.GetString(auditTarget))
 	}
 	if route.category == "security" {
-		fields = append(fields, "remote", c.ClientIP())
+		fields = append(fields, "remote", clientIP(c))
 	}
 	s.audit.Record(route.category, route.action, "failed", fields...)
 }

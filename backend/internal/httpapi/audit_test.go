@@ -15,6 +15,7 @@ import (
 	"github.com/urestic/urestic/backend/internal/db"
 	"github.com/urestic/urestic/backend/internal/notifications"
 	"github.com/urestic/urestic/backend/internal/repositories"
+	"github.com/urestic/urestic/backend/internal/scripts"
 	"github.com/urestic/urestic/backend/internal/secrets"
 	"github.com/urestic/urestic/backend/internal/settings"
 )
@@ -36,7 +37,7 @@ func TestAuditHistorySurvivesReopenAndDoesNotPersistSecrets(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		router = NewRouter(cfg, repositories.NewStore(database), notifications.NewStore(database), settings.NewStore(database), secretManager, authManager, applog.NewStore(database))
+		router = NewRouter(cfg, repositories.NewStore(database), notifications.NewStore(database), settings.NewStore(database), secretManager, authManager, applog.NewStore(database), scripts.NewStore(database, secretManager))
 		return func() { _ = database.Close() }
 	}
 	request := func(method, path, body string, cookie *http.Cookie, wantStatus int) *httptest.ResponseRecorder {

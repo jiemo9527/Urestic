@@ -18,6 +18,7 @@ import (
 	"github.com/urestic/urestic/backend/internal/db"
 	"github.com/urestic/urestic/backend/internal/notifications"
 	"github.com/urestic/urestic/backend/internal/repositories"
+	"github.com/urestic/urestic/backend/internal/scripts"
 	"github.com/urestic/urestic/backend/internal/secrets"
 	"github.com/urestic/urestic/backend/internal/settings"
 )
@@ -139,7 +140,7 @@ func TestSnapshotDeletionHTTPWithRealRestic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	protected := NewRouter(cfg, store, notifications.NewStore(database), settings.NewStore(database), secretManager, authManager, applog.NewStore(database))
+	protected := NewRouter(cfg, store, notifications.NewStore(database), settings.NewStore(database), secretManager, authManager, applog.NewStore(database), scripts.NewStore(database, secretManager))
 	for _, path := range []string{"/api/v1/snapshots/delete", "/api/v1/snapshot-deletions/" + job.ID} {
 		method := "GET"
 		if path == "/api/v1/snapshots/delete" {

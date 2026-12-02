@@ -8,6 +8,9 @@ async function fixture(page) {
   let repository = structuredClone(initialRepo)
   const updates = []
   const generations = []
+  const server = { scripts: [], legacy: [], migrations: [] }
+  let nextId = 1
+  const filesFor = (params) => [{ name: `fixture-backup.${params.scriptType === 'js' ? 'js' : 'py'}`, language: 'text', content: `main:${params.sourceDirs.join(',')}` }, { name: 'fixture-config.json', language: 'json', content: JSON.stringify({ source_dirs: params.sourceDirs }) }]
   await page.route('**/api/v1/**', async route => {
     const request = route.request()
     const path = new URL(request.url()).pathname
@@ -22,14 +25,29 @@ async function fixture(page) {
       data = repository
     }
     if (path.endsWith('/notifications')) data = { items: [channel] }
-    if (path.endsWith('/scripts/generate')) {
+    const method = request.method()
+    const scriptMatch = path.match(/\/scripts\/([0-9a-f]{32})$/)
+    if (path.endsWith('/api/v1/scripts') && method === 'GET') data = { items: server.scripts, legacyFiles: server.legacy }
+    if (path.endsWith('/api/v1/scripts') && method === 'DELETE') { server.scripts = []; server.legacy = []; data = { cleared: true } }
+    if ((path.endsWith('/api/v1/scripts') && method === 'POST') || (scriptMatch && method === 'PUT')) {
       const params = request.postDataJSON()
       generations.push(params)
-      data = { files: [{ name: `fixture-backup.${params.scriptType === 'js' ? 'js' : 'py'}`, language: 'text', content: `main:${params.sourceDirs.join(',')}` }, { name: 'fixture-config.json', language: 'json', content: JSON.stringify({ source_dirs: params.sourceDirs }) }] }
+      const id = scriptMatch?.[1] || String(nextId++).padStart(32, '0')
+      const { resticPassword, ...input } = params
+      data = { id, repositoryName: repository.name, savedAt: new Date().toISOString(), input, files: filesFor(params) }
+      server.scripts = [data, ...server.scripts.filter((item) => item.id !== id)]
+    }
+    if (path.endsWith('/scripts/migrate')) {
+      const body = request.postDataJSON()
+      server.migrations.push(body)
+      let imported = 0
+      for (const item of body.scripts) if (!server.scripts.some((saved) => saved.id === item.id)) { server.scripts.push({ ...item, repositoryName: repository.name }); imported++ }
+      for (const file of body.legacyFiles) if (!server.legacy.some((saved) => saved.name === file.name)) server.legacy.push(file)
+      data = { imported, legacyImported: body.legacyFiles.length }
     }
     await route.fulfill({ json: { success: true, data } })
   })
-  return { updates, generations }
+  return { updates, generations, server }
 }
 
 test('saved repository edits in place with blank protected inputs and a working cancel', async ({ page }) => {
@@ -90,10 +108,11 @@ test('saved script opens visual settings after reload and updates only its own f
   await expect(cards.filter({ hasText: '/after' })).toContainText('fixture-backup.js')
 })
 
-test('old JSON-backed script can start a visual edit without overwriting legacy files', async ({ page }) => {
-  await fixture(page)
+test('browser-only scripts migrate to the server once and legacy edits keep the original files', async ({ page }) => {
+  const { server } = await fixture(page)
   await page.addInitScript(({ repo }) => {
-    if (localStorage.getItem('urestic.generatedFiles')) return
+    if (sessionStorage.getItem('fixture-seeded')) return
+    sessionStorage.setItem('fixture-seeded', '1')
     const config = { mode: 'backup', restic_repository: repo.repoUrl, restic_password: 'fixture-private-old-password', source_dirs: ['/legacy'], tags: ['old'], retention: { keepLast: 6 }, notify: { channelIds: ['channel-fixture'], events: ['backup_failed'], channels: [{ settings: { bot_token: 'fixture-private-token' } }] } }
     localStorage.setItem('urestic.generatedFiles', JSON.stringify([{ name: 'fixture-backup.py', language: 'python', content: 'legacy code' }, { name: 'fixture-config.json', language: 'json', content: JSON.stringify(config) }, { name: 'fixture-crontab.txt', language: 'text', content: '0 2 * * * /bin/sh -c example' }]))
   }, { repo: initialRepo })
@@ -106,16 +125,22 @@ test('old JSON-backed script can start a visual edit without overwriting legacy 
   await form.locator('button[type=submit]').click()
   await expect(page.locator('.saved-script-card')).toHaveCount(1)
   await expect(page.locator('.generated-file-card').filter({ hasText: 'fixture-crontab.txt' })).toBeVisible()
-  const saved = await page.evaluate(() => localStorage.getItem('urestic.savedScripts'))
+  expect(server.migrations).toHaveLength(1)
+  expect(server.legacy.map((file) => file.name)).toContain('fixture-backup.py')
+  expect(await page.evaluate(() => [localStorage.getItem('urestic.generatedFiles'), localStorage.getItem('urestic.savedScripts')])).toEqual([null, null])
+  const saved = JSON.stringify(server.scripts.map((item) => item.input))
   expect(saved).not.toContain('fixture-private-old-password')
   expect(saved).not.toContain('fixture-private-token')
+  await page.reload()
+  await expect(page.locator('.saved-script-card')).toHaveCount(1)
+  expect(server.migrations).toHaveLength(1)
 })
 
-test('recovery import reconnects saved form references when the server assigns new IDs', async ({ page }) => {
+test('old recovery pack scripts are uploaded with references reconnected to new IDs', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
-  await fixture(page)
+  const { server } = await fixture(page)
   const client = {
-    savedScripts: [{ id: 'saved-import', repositoryName: initialRepo.name, savedAt: '2026-12-02T00:00:00Z', input: {
+    savedScripts: [{ id: 'abcdefabcdefabcdefabcdefabcdef12', repositoryName: initialRepo.name, savedAt: '2026-12-02T00:00:00Z', input: {
       repositoryId: 'old-repo-id', mode: 'restore', scriptType: 'python', secretMode: 'placeholder',
       tags: ['restore-tag'], options: { host: 'restore-host' }, restore: { snapshotId: 'abcdef12', targetDir: '/restore/into', includePaths: ['/input/data'] },
       notify: { enabled: true, channelIds: ['old-channel-id'], events: ['backup_failed'] }
@@ -131,7 +156,7 @@ test('recovery import reconnects saved form references when the server assigns n
   await page.getByLabel('导入密码', { exact: true }).fill('fixture-import-password')
   page.once('dialog', (dialog) => dialog.accept())
   await page.locator('input[type=file]').setInputFiles({ name: 'fixture.json', mimeType: 'application/json', buffer: Buffer.from('{}') })
-  await expect.poll(async () => page.evaluate(() => JSON.parse(localStorage.getItem('urestic.savedScripts') || '[]')[0]?.input)).toMatchObject({
+  await expect.poll(() => server.scripts[0]?.input).toMatchObject({
     repositoryId: initialRepo.id,
     notify: { channelIds: [channel.id] }
   })

@@ -27,6 +27,7 @@ import (
 	"github.com/urestic/urestic/backend/internal/notifications"
 	"github.com/urestic/urestic/backend/internal/repositories"
 	"github.com/urestic/urestic/backend/internal/scriptgen"
+	"github.com/urestic/urestic/backend/internal/scripts"
 	"github.com/urestic/urestic/backend/internal/secrets"
 	"github.com/urestic/urestic/backend/internal/settings"
 )
@@ -40,6 +41,7 @@ type server struct {
 	auth      *auth.Manager
 	deletions *snapshotDeletions
 	audit     *applog.Store
+	scripts   *scripts.Store
 }
 
 type loginRequest struct {
@@ -85,7 +87,28 @@ type configExport struct {
 	Notifications    []notificationExport `json:"notifications"`
 	DefaultVariables map[string]string    `json:"defaultVariables"`
 	RcloneConfig     rcloneConfigExport   `json:"rcloneConfig"`
+	Scripts          *scriptsExport       `json:"scripts,omitempty"`
 	Client           json.RawMessage      `json:"client,omitempty"`
+}
+
+// Scripts are keyed by repository/notification names so imports can remap IDs.
+type scriptsExport struct {
+	Items             []scriptExport       `json:"items"`
+	LegacyFiles       []scripts.File       `json:"legacyFiles"`
+	NotificationNames map[string]notifyRef `json:"notificationRefs"`
+}
+
+type scriptExport struct {
+	ID             string          `json:"id"`
+	RepositoryName string          `json:"repositoryName"`
+	SavedAt        time.Time       `json:"savedAt"`
+	Input          json.RawMessage `json:"input"`
+	Files          []scripts.File  `json:"files"`
+}
+
+type notifyRef struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
 }
 
 type repositoryExport struct {
@@ -146,8 +169,8 @@ type resticSnapshot struct {
 	Parent         string   `json:"parent"`
 }
 
-func NewRouter(cfg config.Config, repoStore *repositories.Store, notificationStore *notifications.Store, settingsStore *settings.Store, secretManager *secrets.Manager, authManager *auth.Manager, audit *applog.Store) *gin.Engine {
-	s := server{cfg: cfg, repos: repoStore, notify: notificationStore, settings: settingsStore, secrets: secretManager, auth: authManager, deletions: newSnapshotDeletions(), audit: audit}
+func NewRouter(cfg config.Config, repoStore *repositories.Store, notificationStore *notifications.Store, settingsStore *settings.Store, secretManager *secrets.Manager, authManager *auth.Manager, audit *applog.Store, scriptStore *scripts.Store) *gin.Engine {
+	s := server{cfg: cfg, repos: repoStore, notify: notificationStore, settings: settingsStore, secrets: secretManager, auth: authManager, deletions: newSnapshotDeletions(), audit: audit, scripts: scriptStore}
 	s.deletions.audit = audit
 	r := gin.New()
 	r.HandleMethodNotAllowed = true
@@ -182,6 +205,14 @@ func NewRouter(cfg config.Config, repoStore *repositories.Store, notificationSto
 		protected.PUT("/repositories/:id", s.updateRepository)
 		protected.DELETE("/repositories/:id", s.deleteRepository)
 		protected.POST("/scripts/generate", s.generateScript)
+		protected.GET("/scripts", s.listScripts)
+		protected.POST("/scripts", s.generateScript)
+		protected.PUT("/scripts/:id", s.generateScript)
+		protected.PUT("/scripts/:id/file", s.updateScriptFile)
+		protected.DELETE("/scripts/:id", s.deleteScript)
+		protected.DELETE("/scripts/legacy/file", s.deleteLegacyScriptFile)
+		protected.DELETE("/scripts", s.clearScripts)
+		protected.POST("/scripts/migrate", s.migrateScripts)
 		protected.GET("/snapshots", s.listSnapshots)
 		protected.DELETE("/snapshots/:id", s.deleteSnapshot)
 		protected.POST("/snapshots/delete", s.deleteSnapshots)
@@ -238,14 +269,14 @@ func (s server) login(c *gin.Context) {
 		fail(c, http.StatusUnauthorized, "INVALID_CREDENTIALS", "管理员账号或密码错误。")
 		return
 	}
-	s.audit.Record("security", "login_success", "success", "username", result.User.Username, "remote", c.ClientIP())
+	s.audit.Record("security", "login_success", "success", "username", result.User.Username, "remote", clientIP(c))
 	setSessionCookie(c, result.Token, int(s.auth.TTL().Seconds()))
 	ok(c, result)
 }
 
 func (s server) logout(c *gin.Context) {
 	if user, valid := s.auth.VerifyToken(extractToken(c)); s.auth.Enabled() && valid {
-		s.audit.Record("security", "logout", "success", "username", user.Username, "remote", c.ClientIP())
+		s.audit.Record("security", "logout", "success", "username", user.Username, "remote", clientIP(c))
 	}
 	setSessionCookie(c, "", -1)
 	ok(c, gin.H{"loggedOut": true})
@@ -589,8 +620,22 @@ func (s server) generateScript(c *gin.Context) {
 		request.Notify.Channels = channels
 	}
 	result := scriptgen.Generate(repository, request.Request)
-	s.audit.Record("script", "generate_script", "success", "repository", repository.Name, "repository_id", repository.ID, "source_count", strconv.Itoa(len(request.SourceDirs)), "tag_count", strconv.Itoa(len(request.Tags)), "notify", strconv.FormatBool(request.Notify.Enabled))
-	ok(c, result)
+	if c.FullPath() == "/api/v1/scripts/generate" {
+		s.audit.Record("script", "generate_script", "success", "repository", repository.Name, "repository_id", repository.ID, "source_count", strconv.Itoa(len(request.SourceDirs)), "tag_count", strconv.Itoa(len(request.Tags)), "notify", strconv.FormatBool(request.Notify.Enabled))
+		ok(c, result)
+		return
+	}
+	request.RepositoryID = repository.ID
+	saved, stored := s.saveGeneratedScript(c, request, result)
+	if !stored {
+		return
+	}
+	action := "generate_script"
+	if c.Param("id") != "" {
+		action = "regenerate_script"
+	}
+	s.audit.Record("script", action, "success", "id", saved.ID, "repository", repository.Name, "repository_id", repository.ID, "source_count", strconv.Itoa(len(request.SourceDirs)), "tag_count", strconv.Itoa(len(request.Tags)), "notify", strconv.FormatBool(request.Notify.Enabled))
+	ok(c, saved)
 }
 
 func (s server) listSnapshots(c *gin.Context) {
@@ -896,6 +941,21 @@ func (s server) exportConfig(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "CONFIG_EXPORT_FAILED", "rclone.conf 读取失败。")
 		return
 	}
+	savedScripts, legacyScripts, err := s.scripts.List(c.Request.Context())
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "CONFIG_EXPORT_FAILED", "脚本记录读取失败。")
+		return
+	}
+	scriptsPayload := &scriptsExport{Items: []scriptExport{}, LegacyFiles: []scripts.File{}, NotificationNames: map[string]notifyRef{}}
+	for _, item := range savedScripts {
+		scriptsPayload.Items = append(scriptsPayload.Items, scriptExport{ID: item.ID, RepositoryName: item.RepositoryName, SavedAt: item.SavedAt, Input: item.Input, Files: item.Files})
+	}
+	if legacyScripts != nil {
+		scriptsPayload.LegacyFiles = legacyScripts.Files
+	}
+	for _, item := range notificationItems {
+		scriptsPayload.NotificationNames[item.ID] = notifyRef{Name: item.Name, Type: item.Type}
+	}
 	payload := configExport{
 		FormatVersion:    2,
 		ExportedAt:       time.Now().UTC().Format(time.RFC3339Nano),
@@ -903,6 +963,7 @@ func (s server) exportConfig(c *gin.Context) {
 		Notifications:    notificationsExport,
 		DefaultVariables: defaultVariables,
 		RcloneConfig:     rcloneConfig,
+		Scripts:          scriptsPayload,
 		Client:           request.Client,
 	}
 	pack, err := encryptRecoveryPack(payload, request.Password)
@@ -1072,6 +1133,14 @@ func (s server) importConfig(c *gin.Context) {
 			return
 		}
 	}
+	scriptsRestored := 0
+	if request.Scripts != nil {
+		scriptsRestored, err = s.restoreScripts(c, *request.Scripts)
+		if err != nil {
+			fail(c, http.StatusBadRequest, "CONFIG_IMPORT_FAILED", "脚本记录恢复失败。")
+			return
+		}
+	}
 	s.audit.Record(
 		"settings", "import_config", "success",
 		"format_version", strconv.Itoa(request.FormatVersion),
@@ -1083,6 +1152,7 @@ func (s server) importConfig(c *gin.Context) {
 		"notifications_deleted", strconv.Itoa(notificationsDeleted),
 		"rclone_restored", strconv.FormatBool(rcloneConfigRestored),
 		"rclone_removed", strconv.FormatBool(rcloneConfigRemoved),
+		"scripts_restored", strconv.Itoa(scriptsRestored),
 	)
 
 	response := gin.H{
@@ -1098,6 +1168,8 @@ func (s server) importConfig(c *gin.Context) {
 		"defaultVariablesDeleted":  defaultVariablesDeleted,
 		"rcloneConfigRestored":     rcloneConfigRestored,
 		"rcloneConfigRemoved":      rcloneConfigRemoved,
+		"scriptsRestored":          scriptsRestored,
+		"scriptsIncluded":          request.Scripts != nil,
 	}
 	if len(request.Client) > 0 {
 		response["client"] = request.Client

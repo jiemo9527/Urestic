@@ -7,7 +7,13 @@ import {
   createNotification,
   createRepository,
   exportConfig,
-  generateScript,
+  clearScripts,
+  deleteLegacyScriptFile,
+  deleteScript,
+  listScripts,
+  migrateBrowserScripts,
+  saveScript,
+  updateScriptFile,
   getCurrentUser,
   getInsights,
   getRcloneStatus,
@@ -350,74 +356,102 @@ function checkText(item: Repository) {
   return check.message
 }
 
-function loadSavedGeneratedFiles() {
-  try { generatedFiles.value = readLegacyFiles(JSON.parse(localStorage.getItem('urestic.generatedFiles') || '[]')) } catch { generatedFiles.value = [] }
-  try { savedScripts.value = readSavedScripts(JSON.parse(localStorage.getItem('urestic.savedScripts') || '[]')) } catch { savedScripts.value = [] }
-  selectFallbackFile()
+const browserScriptKeys = ['urestic.savedScripts', 'urestic.generatedFiles']
+let fileSaveTimer: ReturnType<typeof window.setTimeout> | undefined
+let pendingFileSave: (FileSelection & { content: string }) | undefined
+
+async function loadServerScripts() {
+  const result = await listScripts()
+  const old = selectedFile.value
+  savedScripts.value = (result.items ?? []).map((item) => ({ ...item, input: scriptInput(item.input) }))
+  generatedFiles.value = (result.legacyFiles ?? []).map((file) => ({ ...file, savedAt: '' }))
+  if (!old || !selectedGeneratedFile.value) selectFallbackFile()
 }
 
-function storeScripts(items: SavedScript[]) {
-  localStorage.setItem('urestic.savedScripts', JSON.stringify(items))
-  savedScripts.value = items
-}
-
-function storeLegacyFiles(items: SavedGeneratedFile[]) {
-  localStorage.setItem('urestic.generatedFiles', JSON.stringify(items))
-  generatedFiles.value = items
-}
-
-function saveGeneratedScript(id: string, input: ScriptGenerateInput, files: GeneratedFile[]) {
-  if (!files.length) throw new Error(t('app.noGeneratedFiles'))
-  const item: SavedScript = {
-    id: id || newScriptId(), savedAt: new Date().toISOString(), input: scriptInput(input), files,
-    repositoryName: repositories.value.find((repo) => repo.id === input.repositoryId)?.name || ''
+// Older versions kept scripts only in this browser. Upload them once; the server
+// keeps any existing record, so retrying or migrating a second browser is safe.
+async function migrateLocalScripts() {
+  let scripts: unknown[] = []
+  let legacy: GeneratedFile[] = []
+  try { scripts = readSavedScripts(JSON.parse(localStorage.getItem(browserScriptKeys[0]) || '[]')) } catch { /* ignore corrupt data */ }
+  try { legacy = readLegacyFiles(JSON.parse(localStorage.getItem(browserScriptKeys[1]) || '[]')).map(({ name, language, content }) => ({ name, language, content })) } catch { /* ignore corrupt data */ }
+  if (!scripts.length && !legacy.length) {
+    browserScriptKeys.forEach((key) => localStorage.removeItem(key))
+    return
   }
-  storeScripts([item, ...savedScripts.value.filter((script) => script.id !== item.id)])
-  selectGeneratedFile(files[0], item.id)
-  editingScriptId.value = ''
-  editingLegacyFile.value = ''
+  const result = await migrateBrowserScripts(scripts, legacy)
+  browserScriptKeys.forEach((key) => localStorage.removeItem(key))
+  if (result.imported || result.legacyImported) feedback.value = t('app.browserScriptsMigrated', { count: result.imported + result.legacyImported })
 }
 
-function newScriptId() {
-  // randomUUID requires a secure context; getRandomValues also works over HTTP.
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
+function selectedServerId(selection: FileSelection) {
+  return selection.scriptId || 'legacy'
 }
 
 function updateGeneratedFileContent(content: string) {
   const selection = selectedFile.value
   if (!selection) return
   const savedAt = new Date().toISOString()
+  if (selection.scriptId) {
+    savedScripts.value = savedScripts.value.map((item) => item.id === selection.scriptId ? {
+      ...item, savedAt, files: item.files.map((file) => file.name === selection.name ? { ...file, content } : file)
+    } : item)
+  } else {
+    generatedFiles.value = generatedFiles.value.map((file) => file.name === selection.name ? { ...file, content, savedAt } : file)
+  }
+  // Debounce typing so each keystroke does not become a separate server write.
+  if (pendingFileSave && (pendingFileSave.scriptId !== selection.scriptId || pendingFileSave.name !== selection.name)) void flushFileSave()
+  pendingFileSave = { ...selection, content }
+  if (fileSaveTimer) window.clearTimeout(fileSaveTimer)
+  fileSaveTimer = window.setTimeout(() => void flushFileSave(), 600)
+}
+
+async function flushFileSave() {
+  if (fileSaveTimer) window.clearTimeout(fileSaveTimer)
+  fileSaveTimer = undefined
+  const change = pendingFileSave
+  pendingFileSave = undefined
+  if (!change) return
   try {
-    if (selection.scriptId) {
-      storeScripts(savedScripts.value.map((item) => item.id === selection.scriptId ? {
-        ...item, savedAt, files: item.files.map((file) => file.name === selection.name ? { ...file, content } : file)
-      } : item))
-    } else {
-      storeLegacyFiles(generatedFiles.value.map((file) => file.name === selection.name ? { ...file, content, savedAt } : file))
-    }
+    await updateScriptFile(selectedServerId(change), change.name, change.content)
+  } catch (error) {
+    errorMessage.value = t('app.scriptFileSaveFailed', { message: error instanceof Error ? error.message : String(error) })
+  }
+}
+
+async function deleteGeneratedFile(file: GeneratedFile) {
+  try {
+    await deleteLegacyScriptFile(file.name)
+    generatedFiles.value = generatedFiles.value.filter((item) => item.name !== file.name)
+    if (!selectedGeneratedFile.value) selectFallbackFile()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : String(error)
   }
 }
 
-function deleteGeneratedFile(file: GeneratedFile) {
-  storeLegacyFiles(generatedFiles.value.filter((item) => item.name !== file.name))
-  if (!selectedGeneratedFile.value) selectFallbackFile()
-}
-
-function deleteSavedScript(item: SavedScript) {
+async function deleteSavedScript(item: SavedScript) {
   if (!window.confirm(t('app.confirmDeleteSavedScript'))) return
-  storeScripts(savedScripts.value.filter((script) => script.id !== item.id))
-  if (editingScriptId.value === item.id) resetScriptEditor()
-  if (!selectedGeneratedFile.value) selectFallbackFile()
+  try {
+    await deleteScript(item.id)
+    savedScripts.value = savedScripts.value.filter((script) => script.id !== item.id)
+    if (editingScriptId.value === item.id) resetScriptEditor()
+    if (!selectedGeneratedFile.value) selectFallbackFile()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : String(error)
+  }
 }
 
-function clearGeneratedFiles() {
+async function clearGeneratedFiles() {
   if (!window.confirm(t('app.confirmClearSavedScripts'))) return
-  storeScripts([])
-  storeLegacyFiles([])
-  resetScriptEditor()
-  selectFallbackFile()
+  try {
+    await clearScripts()
+    savedScripts.value = []
+    generatedFiles.value = []
+    resetScriptEditor()
+    selectFallbackFile()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : String(error)
+  }
 }
 
 function snapshotMatchesExpanded(snapshot: Snapshot) {
@@ -499,6 +533,8 @@ async function loadData() {
     repositories.value = repositoryItems
     notificationTemplates.value = notificationTemplateItems
     notifications.value = notificationItems
+    await migrateLocalScripts().catch((error) => { errorMessage.value = t('app.browserScriptsMigrationFailed', { message: error instanceof Error ? error.message : String(error) }) })
+    await loadServerScripts().catch((error) => { errorMessage.value = error instanceof Error ? error.message : String(error) })
     if (!editingScriptId.value && !editingLegacyFile.value && !builderForm.repositoryId && repositoryItems[0]) {
       builderForm.repositoryId = repositoryItems[0].id
     }
@@ -897,8 +933,13 @@ async function submitGenerate() {
         events: includeNotify ? notifyEvents.value : []
       }
     }
-    const result = await generateScript(input)
-    saveGeneratedScript(id, input, result.files)
+    await flushFileSave()
+    const saved = await saveScript(input, id)
+    const item: SavedScript = { ...saved, input: scriptInput(saved.input) }
+    savedScripts.value = [item, ...savedScripts.value.filter((script) => script.id !== item.id)]
+    selectGeneratedFile(item.files[0], item.id)
+    editingScriptId.value = ''
+    editingLegacyFile.value = ''
     feedback.value = t(update ? 'app.savedScriptUpdated' : 'app.copied')
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : String(error)
@@ -1106,15 +1147,8 @@ async function exportSettings() {
   }
   pending.value = 'export-config'
   try {
+    await flushFileSave()
     const client: ClientConfigExport = {
-      generatedFiles: generatedFiles.value,
-      savedScripts: savedScripts.value.map((script) => ({
-        ...script,
-        repositoryName: repositories.value.find((item) => item.id === script.input.repositoryId)?.name || '',
-        input: { ...script.input, repositoryId: repositories.value.some((item) => item.id === script.input.repositoryId) ? script.input.repositoryId : '' }
-      })),
-      scriptNotificationRefs: Object.fromEntries(notifications.value.map((item) => [item.id, { name: item.name, type: item.type }])),
-      selectedGeneratedFileName: selectedFile.value?.scriptId === '' ? selectedFile.value.name : '',
       theme: theme.value,
       locale: locale.value
     }
@@ -1157,7 +1191,7 @@ async function importSettings(event: Event) {
     if (!window.confirm(t('app.confirmImportConfig'))) return
     const result = await importConfig(parsed, recoveryPackForm.importPassword)
     await loadData()
-    applyClientConfig(result.client)
+    await applyClientConfig(result.client, result.scriptsIncluded === true)
     recoveryPackForm.importPassword = ''
     feedback.value = t('app.importConfigSuccess', {
       repositoriesCreated: result.repositoriesCreated,
@@ -1177,25 +1211,27 @@ async function importSettings(event: Event) {
   }
 }
 
-function applyClientConfig(client?: ClientConfigExport) {
-  if (!client) return
-  if (Array.isArray(client.generatedFiles)) storeLegacyFiles(readLegacyFiles(client.generatedFiles))
-  if (Array.isArray(client.savedScripts)) {
-    storeScripts(readSavedScripts(client.savedScripts).map((script) => {
+async function applyClientConfig(client: ClientConfigExport | undefined, serverScriptsRestored: boolean) {
+  // New packs restore scripts on the server. Old packs carried them in the
+  // browser section: upload those so they are not silently lost.
+  if (client && !serverScriptsRestored && (Array.isArray(client.savedScripts) || Array.isArray(client.generatedFiles))) {
+    const scripts = readSavedScripts(client.savedScripts).map((script) => {
       const repo = repositories.value.find((item) => item.name === script.repositoryName)
-      const channelIds = script.input.notify.channelIds.map((id) => {
+      const channelIds = script.input.notify.channelIds.flatMap((id) => {
         const reference = Object.hasOwn(client.scriptNotificationRefs || {}, id) ? client.scriptNotificationRefs?.[id] : undefined
-        return notifications.value.find((item) => item.name === reference?.name && item.type === reference.type)?.id || id
+        const match = notifications.value.find((item) => item.name === reference?.name && item.type === reference.type)
+        return match ? [match.id] : []
       })
-      return { ...script, input: { ...script.input, repositoryId: repo?.id || script.input.repositoryId, notify: { ...script.input.notify, channelIds } } }
-    }))
-  } else if (Array.isArray(client.generatedFiles)) {
-    storeScripts([])
+      return { ...script, input: { ...script.input, repositoryId: repo?.id || '', notify: { ...script.input.notify, channelIds } } }
+    })
+    const legacy = readLegacyFiles(client.generatedFiles).map(({ name, language, content }) => ({ name, language, content }))
+    await clearScripts()
+    if (scripts.length || legacy.length) await migrateBrowserScripts(scripts, legacy)
   }
+  await loadServerScripts()
   resetScriptEditor()
-  const selectedLegacyFile = generatedFiles.value.find((file) => file.name === client.selectedGeneratedFileName)
-  if (selectedLegacyFile) selectGeneratedFile(selectedLegacyFile)
-  else selectFallbackFile()
+  selectFallbackFile()
+  if (!client) return
   if (client.theme === 'dark' || client.theme === 'light') {
     theme.value = client.theme
     applyTheme(theme.value)
@@ -1236,7 +1272,6 @@ function handlePopState() {
 
 onMounted(async () => {
   applyTheme(theme.value)
-  loadSavedGeneratedFiles()
   window.addEventListener('popstate', handlePopState)
   if (window.location.pathname === '/' || routeToView(window.location.pathname) === 'dashboard' && window.location.pathname !== '/overview') {
     window.history.replaceState({ view: activeView.value }, '', viewPath(activeView.value))

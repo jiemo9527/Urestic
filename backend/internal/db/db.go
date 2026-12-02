@@ -74,6 +74,14 @@ func migrate(database *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_audit_events_created_at ON audit_events(created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_events_login_failures ON audit_events(id) WHERE action = 'login' AND status = 'failed'`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_events_other ON audit_events(id) WHERE NOT (action = 'login' AND status = 'failed')`,
+		`CREATE TABLE IF NOT EXISTS saved_scripts (
+			id TEXT PRIMARY KEY,
+			repository_id TEXT NOT NULL DEFAULT '',
+			input_json TEXT,
+			files_ciphertext TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
 	}
 
 	for _, statement := range statements {

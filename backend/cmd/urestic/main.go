@@ -16,6 +16,7 @@ import (
 	"github.com/urestic/urestic/backend/internal/httpapi"
 	"github.com/urestic/urestic/backend/internal/notifications"
 	"github.com/urestic/urestic/backend/internal/repositories"
+	"github.com/urestic/urestic/backend/internal/scripts"
 	"github.com/urestic/urestic/backend/internal/secrets"
 	"github.com/urestic/urestic/backend/internal/settings"
 )
@@ -48,7 +49,7 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go audit.Maintain(ctx)
-	router := httpapi.NewRouter(cfg, repositoryStore, notificationStore, settingsStore, secretManager, authManager, audit)
+	router := httpapi.NewRouter(cfg, repositoryStore, notificationStore, settingsStore, secretManager, authManager, audit, scripts.NewStore(database, secretManager))
 
 	log.Printf("starting urestic on %s", cfg.Addr)
 	if err := router.Run(cfg.Addr); err != nil {

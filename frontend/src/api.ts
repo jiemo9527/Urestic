@@ -279,9 +279,10 @@ export interface RcloneConfigExport {
 }
 
 export interface ClientConfigExport {
-  savedScripts?: import('./savedScripts').SavedScript[]
+  // Older recovery packs carried browser-local scripts; new packs store them server-side.
+  savedScripts?: unknown[]
   scriptNotificationRefs?: Record<string, { name: string; type: string }>
-  generatedFiles?: Array<GeneratedFile & { savedAt: string }>
+  generatedFiles?: GeneratedFile[]
   selectedGeneratedFileName?: string
   theme?: string
   locale?: string
@@ -300,6 +301,7 @@ export interface ConfigImportResult {
   defaultVariablesDeleted: number
   rcloneConfigRestored: boolean
   rcloneConfigRemoved: boolean
+  scriptsIncluded?: boolean
   client?: ClientConfigExport
 }
 
@@ -362,8 +364,52 @@ export async function removeRepository(id: string): Promise<void> {
   await request<{ deleted: boolean }>(`/api/v1/repositories/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
+export interface ServerScript {
+  id: string
+  repositoryName: string
+  savedAt: string
+  input?: unknown
+  files: GeneratedFile[]
+}
+
+export interface ServerScriptList {
+  items: ServerScript[]
+  legacyFiles: GeneratedFile[]
+}
+
 export async function generateScript(input: ScriptGenerateInput): Promise<ScriptGenerateResult> {
   return request<ScriptGenerateResult>('/api/v1/scripts/generate', jsonInit('POST', input))
+}
+
+export async function listScripts(): Promise<ServerScriptList> {
+  return request<ServerScriptList>('/api/v1/scripts')
+}
+
+// Generates files and stores them on the server; an id regenerates that record.
+export async function saveScript(input: ScriptGenerateInput, id = ''): Promise<ServerScript> {
+  return id
+    ? request<ServerScript>(`/api/v1/scripts/${encodeURIComponent(id)}`, jsonInit('PUT', input))
+    : request<ServerScript>('/api/v1/scripts', jsonInit('POST', input))
+}
+
+export async function updateScriptFile(id: string, name: string, content: string): Promise<void> {
+  await request<{ saved: boolean }>(`/api/v1/scripts/${encodeURIComponent(id)}/file`, jsonInit('PUT', { name, content }))
+}
+
+export async function deleteScript(id: string): Promise<void> {
+  await request<{ deleted: boolean }>(`/api/v1/scripts/${encodeURIComponent(id)}`, { method: 'DELETE' })
+}
+
+export async function deleteLegacyScriptFile(name: string): Promise<void> {
+  await request<{ deleted: boolean }>(`/api/v1/scripts/legacy/file?name=${encodeURIComponent(name)}`, { method: 'DELETE' })
+}
+
+export async function clearScripts(): Promise<void> {
+  await request<{ cleared: boolean }>('/api/v1/scripts', { method: 'DELETE' })
+}
+
+export async function migrateBrowserScripts(scripts: unknown[], legacyFiles: GeneratedFile[]): Promise<{ imported: number; legacyImported: number }> {
+  return request<{ imported: number; legacyImported: number }>('/api/v1/scripts/migrate', jsonInit('POST', { scripts, legacyFiles }))
 }
 
 export async function listSnapshots(repositoryId: string): Promise<Snapshot[]> {
