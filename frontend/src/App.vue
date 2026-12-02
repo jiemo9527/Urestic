@@ -1,10 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   ApiRequestError,
   changePassword,
-  clearAppLogs,
   createNotification,
   createRepository,
   exportConfig,
@@ -32,9 +31,11 @@ import {
   type SnapshotDeletion,
   testNotification,
   updateRcloneBinary,
+  updateRepository,
   updateNotification,
   type AuthUser,
   type AppLogEntry,
+  type AppLogFilters,
   type BackendTemplate,
   type ClientConfigExport,
   type GeneratedFile,
@@ -44,15 +45,17 @@ import {
   type Repository,
   type RcloneRemote,
   type RcloneStatus,
+  type ScriptGenerateInput,
   type Snapshot,
   type SystemInfo
 } from './api'
+import { legacyScriptInput, readLegacyFiles, readSavedScripts, scriptInput, type SavedGeneratedFile, type SavedScript } from './savedScripts'
 
 type View = 'dashboard' | 'repositories' | 'builder' | 'notifications' | 'settings'
 type Theme = 'dark' | 'light'
 type SettingSection = 'system' | 'rclone' | 'recovery' | 'password' | 'logs'
 type RepositoryCheck = { status: 'valid' | 'invalid' | 'checking'; message: string; count?: number; checkedAt?: string }
-type SavedGeneratedFile = GeneratedFile & { savedAt: string }
+type FileSelection = { scriptId: string; name: string }
 
 const { t, locale } = useI18n()
 const authChecked = ref(false)
@@ -75,7 +78,11 @@ const insights = ref<InsightSummary | null>(null)
 const notificationTemplates = ref<NotificationTemplate[]>([])
 const notifications = ref<NotificationChannel[]>([])
 const generatedFiles = ref<SavedGeneratedFile[]>([])
-const selectedGeneratedFileName = ref('')
+const savedScripts = ref<SavedScript[]>([])
+const selectedFile = ref<FileSelection | null>(null)
+const editingScriptId = ref('')
+const editingLegacyFile = ref('')
+const scriptHeading = ref<HTMLElement | null>(null)
 const repositoryChecks = ref<Record<string, RepositoryCheck>>({})
 const activeRepositoryModal = ref<Repository | null>(null)
 const importFileInput = ref<HTMLInputElement | null>(null)
@@ -92,20 +99,25 @@ const snapshotTaskError = ref('')
 let snapshotDeletionTimer: ReturnType<typeof window.setTimeout> | undefined
 const activeSettingsSection = ref<SettingSection>('system')
 const logEntries = ref<AppLogEntry[]>([])
-const logKeyword = ref('')
+const logFilters = reactive<AppLogFilters>({ query: '', category: '', status: '' })
+let appliedLogFilters = { ...logFilters }
+const logCategories = ['security', 'repository', 'snapshot', 'notification', 'settings', 'script', 'system']
+const logStatuses = ['success', 'failed', 'started']
+const logCursors = ref([0])
+const nextLogCursor = ref(0)
+const logLoading = ref(false)
+const logError = ref('')
 const logAutoRefresh = ref(false)
+const logVisible = computed(() => authenticated.value && activeView.value === 'settings' && activeSettingsSection.value === 'logs')
+let logRequest: AbortController | undefined
 let logRefreshTimer: ReturnType<typeof window.setInterval> | undefined
 
 const loginForm = reactive({ username: 'admin', password: '' })
-const repositoryForm = reactive({
-  name: '',
-  backend: 'r2',
-  repoUrl: '',
-  password: '',
-  description: '',
-  variables: {} as Record<string, string>
-})
-const builderForm = reactive({
+const editingRepository = ref<Repository | null>(null)
+const repositoryNameInput = ref<HTMLInputElement | null>(null)
+const repositoryForm = reactive(emptyRepositoryForm())
+const keepRepositoryCredentials = computed(() => editingRepository.value?.backend === repositoryForm.backend)
+const defaultBuilderForm = {
   repositoryId: '',
   scriptType: 'python',
   secretMode: 'inline',
@@ -142,7 +154,8 @@ const builderForm = reactive({
   notifyOnSuccess: false,
   notifyOnBackupFailed: true,
   notifyOnPruneFailed: true
-})
+}
+const builderForm = reactive({ ...defaultBuilderForm })
 const snapshotForm = reactive({ repositoryId: '' })
 const recoveryPackForm = reactive({ exportPassword: '', exportPasswordConfirm: '', importPassword: '' })
 const notificationForm = reactive({
@@ -170,7 +183,14 @@ const settingsSections: Array<{ key: SettingSection; labelKey: string }> = [
 const activeTitle = computed(() => t(`app.${menuItems.find((item) => item.key === activeView.value)?.labelKey || 'dashboard'}`))
 const activeBackend = computed(() => backends.value.find((item) => item.id === repositoryForm.backend))
 const activeNotificationTemplate = computed(() => notificationTemplates.value.find((item) => item.type === notificationForm.type))
-const selectedGeneratedFile = computed(() => generatedFiles.value.find((file) => file.name === selectedGeneratedFileName.value) || generatedFiles.value[0] || null)
+const selectedGeneratedFile = computed(() => {
+  const selection = selectedFile.value
+  if (!selection) return null
+  const files = selection.scriptId ? savedScripts.value.find((item) => item.id === selection.scriptId)?.files : generatedFiles.value
+  return files?.find((file) => file.name === selection.name) || null
+})
+const legacyScriptInputs = computed(() => new Map(generatedFiles.value.map((file) => [file.name, legacyScriptInput(file, generatedFiles.value, repositories.value)])))
+const missingScriptNotifications = computed(() => builderForm.notifyChannelIds.filter((id) => !notifications.value.some((item) => item.id === id)))
 const activeSnapshotRepository = computed(() => activeRepositoryModal.value || repositories.value.find((item) => item.id === snapshotForm.repositoryId) || null)
 const staleHosts = computed(() => (insights.value?.hosts || []).filter((item) => item.stale))
 const scriptTypeOptions = computed(() => builderForm.restoreMode ? ['python', 'js', 'sh', 'ps1'] : ['python', 'js', 'sh', 'ps1', 'cron'])
@@ -211,10 +231,19 @@ const pagedSnapshots = computed(() => {
   const start = (page - 1) * snapshotPageSize
   return filteredSnapshots.value.slice(start, start + snapshotPageSize)
 })
-const displayedLogEntries = computed(() => {
-  const query = logKeyword.value.trim().toLowerCase()
-  if (!query) return logEntries.value
-  return logEntries.value.filter((item) => `${item.time} ${item.message}`.toLowerCase().includes(query))
+watch(logVisible, (visible) => {
+  if (visible) {
+    void loadLogPage()
+  } else {
+    logRequest?.abort()
+    logRequest = undefined
+    logLoading.value = false
+    logEntries.value = []
+    logError.value = ''
+    logCursors.value = [0]
+    nextLogCursor.value = 0
+  }
+  syncLogAutoRefresh()
 })
 
 watch(() => builderForm.restoreMode, (enabled) => {
@@ -293,8 +322,15 @@ function backendClass(backend: string) {
   return `backend-${backend}`
 }
 
-function selectGeneratedFile(file: GeneratedFile) {
-  selectedGeneratedFileName.value = file.name
+function selectGeneratedFile(file: GeneratedFile, scriptId = '') {
+  selectedFile.value = { scriptId, name: file.name }
+}
+
+function selectFallbackFile() {
+  const script = savedScripts.value[0]
+  if (script?.files[0]) selectGeneratedFile(script.files[0], script.id)
+  else if (generatedFiles.value[0]) selectGeneratedFile(generatedFiles.value[0])
+  else selectedFile.value = null
 }
 
 function formatDate(value?: string) {
@@ -315,47 +351,73 @@ function checkText(item: Repository) {
 }
 
 function loadSavedGeneratedFiles() {
-  try {
-    const saved = JSON.parse(localStorage.getItem('urestic.generatedFiles') || '[]') as SavedGeneratedFile[]
-    generatedFiles.value = saved.filter((file) => file.name && typeof file.content === 'string')
-    selectedGeneratedFileName.value = generatedFiles.value[0]?.name || ''
-  } catch {
-    generatedFiles.value = []
+  try { generatedFiles.value = readLegacyFiles(JSON.parse(localStorage.getItem('urestic.generatedFiles') || '[]')) } catch { generatedFiles.value = [] }
+  try { savedScripts.value = readSavedScripts(JSON.parse(localStorage.getItem('urestic.savedScripts') || '[]')) } catch { savedScripts.value = [] }
+  selectFallbackFile()
+}
+
+function storeScripts(items: SavedScript[]) {
+  localStorage.setItem('urestic.savedScripts', JSON.stringify(items))
+  savedScripts.value = items
+}
+
+function storeLegacyFiles(items: SavedGeneratedFile[]) {
+  localStorage.setItem('urestic.generatedFiles', JSON.stringify(items))
+  generatedFiles.value = items
+}
+
+function saveGeneratedScript(id: string, input: ScriptGenerateInput, files: GeneratedFile[]) {
+  if (!files.length) throw new Error(t('app.noGeneratedFiles'))
+  const item: SavedScript = {
+    id: id || newScriptId(), savedAt: new Date().toISOString(), input: scriptInput(input), files,
+    repositoryName: repositories.value.find((repo) => repo.id === input.repositoryId)?.name || ''
   }
+  storeScripts([item, ...savedScripts.value.filter((script) => script.id !== item.id)])
+  selectGeneratedFile(files[0], item.id)
+  editingScriptId.value = ''
+  editingLegacyFile.value = ''
 }
 
-function persistGeneratedFiles() {
-  localStorage.setItem('urestic.generatedFiles', JSON.stringify(generatedFiles.value))
-}
-
-function saveGeneratedFiles(files: GeneratedFile[]) {
-  const now = new Date().toISOString()
-  const incoming = files.map((file) => ({ ...file, savedAt: now }))
-  const rest = generatedFiles.value.filter((file) => !incoming.some((item) => item.name === file.name))
-  generatedFiles.value = [...incoming, ...rest]
-  selectedGeneratedFileName.value = incoming[0]?.name || generatedFiles.value[0]?.name || ''
-  persistGeneratedFiles()
+function newScriptId() {
+  // randomUUID requires a secure context; getRandomValues also works over HTTP.
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
 function updateGeneratedFileContent(content: string) {
-  const name = selectedGeneratedFile.value?.name
-  if (!name) return
-  generatedFiles.value = generatedFiles.value.map((file) => (file.name === name ? { ...file, content, savedAt: new Date().toISOString() } : file))
-  persistGeneratedFiles()
+  const selection = selectedFile.value
+  if (!selection) return
+  const savedAt = new Date().toISOString()
+  try {
+    if (selection.scriptId) {
+      storeScripts(savedScripts.value.map((item) => item.id === selection.scriptId ? {
+        ...item, savedAt, files: item.files.map((file) => file.name === selection.name ? { ...file, content } : file)
+      } : item))
+    } else {
+      storeLegacyFiles(generatedFiles.value.map((file) => file.name === selection.name ? { ...file, content, savedAt } : file))
+    }
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : String(error)
+  }
 }
 
 function deleteGeneratedFile(file: GeneratedFile) {
-  generatedFiles.value = generatedFiles.value.filter((item) => item.name !== file.name)
-  if (selectedGeneratedFileName.value === file.name) {
-    selectedGeneratedFileName.value = generatedFiles.value[0]?.name || ''
-  }
-  persistGeneratedFiles()
+  storeLegacyFiles(generatedFiles.value.filter((item) => item.name !== file.name))
+  if (!selectedGeneratedFile.value) selectFallbackFile()
+}
+
+function deleteSavedScript(item: SavedScript) {
+  if (!window.confirm(t('app.confirmDeleteSavedScript'))) return
+  storeScripts(savedScripts.value.filter((script) => script.id !== item.id))
+  if (editingScriptId.value === item.id) resetScriptEditor()
+  if (!selectedGeneratedFile.value) selectFallbackFile()
 }
 
 function clearGeneratedFiles() {
-  generatedFiles.value = []
-  selectedGeneratedFileName.value = ''
-  persistGeneratedFiles()
+  if (!window.confirm(t('app.confirmClearSavedScripts'))) return
+  storeScripts([])
+  storeLegacyFiles([])
+  resetScriptEditor()
+  selectFallbackFile()
 }
 
 function snapshotMatchesExpanded(snapshot: Snapshot) {
@@ -413,6 +475,7 @@ async function submitLogin() {
 
 async function logout() {
   await logoutAdmin()
+  resetRepositoryForm()
   authenticated.value = false
   authUser.value = null
 }
@@ -436,8 +499,7 @@ async function loadData() {
     repositories.value = repositoryItems
     notificationTemplates.value = notificationTemplateItems
     notifications.value = notificationItems
-    builderForm.notifyChannelIds = builderForm.notifyChannelIds.filter((id) => notificationItems.some((item) => item.id === id))
-    if (!builderForm.repositoryId && repositoryItems[0]) {
+    if (!editingScriptId.value && !editingLegacyFile.value && !builderForm.repositoryId && repositoryItems[0]) {
       builderForm.repositoryId = repositoryItems[0].id
     }
   } finally {
@@ -524,23 +586,49 @@ async function refresh() {
   }
 }
 
+function emptyRepositoryForm(backend = 'r2') {
+  return { name: '', backend, repoUrl: '', password: '', description: '', variables: {} as Record<string, string> }
+}
+
+function editableRepositoryVariables(item: Repository) {
+  return Object.fromEntries(Object.entries(item.variables).filter(([key, value]) => !item.secretFields?.includes(key) && value !== '********'))
+}
+
+function editRepository(item: Repository) {
+  editingRepository.value = item
+  Object.assign(repositoryForm, emptyRepositoryForm(item.backend), {
+    name: item.name, repoUrl: item.repoUrl, description: item.description,
+    variables: editableRepositoryVariables(item)
+  })
+  feedback.value = ''
+  errorMessage.value = ''
+  void nextTick(() => repositoryNameInput.value?.focus())
+}
+
+function resetRepositoryForm() {
+  editingRepository.value = null
+  Object.assign(repositoryForm, emptyRepositoryForm())
+}
+
+function changeRepositoryBackend(backend: string) {
+  repositoryForm.backend = backend
+  repositoryForm.variables = keepRepositoryCredentials.value && editingRepository.value ? editableRepositoryVariables(editingRepository.value) : {}
+  repositoryForm.password = ''
+}
+
 async function submitRepository() {
+  if (pending.value === 'repository') return
   pending.value = 'repository'
   errorMessage.value = ''
   feedback.value = ''
   try {
-    await createRepository({
-      name: repositoryForm.name,
-      backend: repositoryForm.backend,
-      repoUrl: repositoryForm.repoUrl,
-      password: repositoryForm.password,
-      variables: { ...repositoryForm.variables },
-      description: repositoryForm.description
-    })
-    repositoryForm.name = ''
-    repositoryForm.password = ''
-    repositoryForm.description = ''
-    repositories.value = await listRepositories()
+    const id = editingRepository.value?.id
+    const payload = { ...repositoryForm, variables: { ...repositoryForm.variables } }
+    const saved = id ? await updateRepository(id, payload) : await createRepository(payload)
+    repositories.value = id ? repositories.value.map((item) => item.id === id ? saved : item) : [saved, ...repositories.value]
+    if (!builderForm.repositoryId && !editingScriptId.value && !editingLegacyFile.value) builderForm.repositoryId = saved.id
+    if (id) delete repositoryChecks.value[id]
+    resetRepositoryForm()
     feedback.value = t('app.repositorySaved')
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : String(error)
@@ -552,7 +640,9 @@ async function submitRepository() {
 async function deleteRepository(item: Repository) {
   if (!window.confirm(t('app.confirmDeleteRepository'))) return
   await removeRepository(item.id)
+  if (editingRepository.value?.id === item.id) resetRepositoryForm()
   repositories.value = repositories.value.filter((repository) => repository.id !== item.id)
+  if (builderForm.repositoryId === item.id) builderForm.repositoryId = ''
   if (activeRepositoryModal.value?.id === item.id) {
     activeRepositoryModal.value = null
     snapshots.value = []
@@ -659,37 +749,36 @@ async function detectAllRepositories() {
 
 function setSettingsSection(section: SettingSection) {
   activeSettingsSection.value = section
-  if (section === 'logs') {
-    void refreshLogs()
-  }
-  syncLogAutoRefresh()
 }
 
-async function refreshLogs() {
-  pending.value = 'logs-refresh'
-  errorMessage.value = ''
+async function loadLogPage(cursors = logCursors.value, filters = appliedLogFilters) {
+  if (logLoading.value) return
+  const request = new AbortController()
+  logRequest = request
+  logLoading.value = true
+  logError.value = ''
   try {
-    logEntries.value = await listAppLogs('', 500)
+    const page = await listAppLogs(filters, cursors[cursors.length - 1], request.signal)
+    if (request.signal.aborted) return
+    logEntries.value = page.items
+    logCursors.value = cursors
+    nextLogCursor.value = page.nextBeforeId ?? 0
+    appliedLogFilters = filters
   } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : String(error)
+    if (request.signal.aborted) return
+    const message = error instanceof Error ? error.message : String(error)
+    if (error instanceof ApiRequestError && error.status === 401) {
+      authenticated.value = false
+      authUser.value = null
+      errorMessage.value = message
+    } else {
+      logError.value = message
+    }
   } finally {
-    pending.value = ''
-  }
-}
-
-async function clearRuntimeLogs() {
-  pending.value = 'logs-clear'
-  errorMessage.value = ''
-  feedback.value = ''
-  try {
-    await clearAppLogs()
-    logEntries.value = []
-    logKeyword.value = ''
-    feedback.value = t('app.logsCleared')
-  } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : String(error)
-  } finally {
-    pending.value = ''
+    if (logRequest === request) {
+      logRequest = undefined
+      logLoading.value = false
+    }
   }
 }
 
@@ -698,18 +787,71 @@ function syncLogAutoRefresh() {
     window.clearInterval(logRefreshTimer)
     logRefreshTimer = undefined
   }
-  if (logAutoRefresh.value && activeSettingsSection.value === 'logs') {
-    logRefreshTimer = window.setInterval(() => void refreshLogs(), 5000)
+  if (logAutoRefresh.value && logVisible.value) {
+    logRefreshTimer = window.setInterval(() => {
+      if (logCursors.value.length === 1) void loadLogPage()
+    }, 5000)
   }
 }
 
+function resetScriptEditor() {
+  editingScriptId.value = ''
+  editingLegacyFile.value = ''
+  Object.assign(builderForm, defaultBuilderForm, { repositoryId: repositories.value[0]?.id || '' })
+}
+
+function applyScriptInput(input: ScriptGenerateInput) {
+  const { options, retention, restore, notify } = input
+  Object.assign(builderForm, {
+    repositoryId: repositories.value.some((item) => item.id === input.repositoryId) ? input.repositoryId : '',
+    scriptType: input.scriptType, restoreMode: input.mode === 'restore', secretMode: input.secretMode,
+    sourceDirsText: input.sourceDirs.join(', '), tagsText: input.tags.join(', '), cron: input.cron || defaultBuilderForm.cron,
+    restoreSnapshotId: restore.snapshotId, restoreTargetDir: restore.targetDir, restorePathsText: restore.includePaths.join(', '),
+    ...retention,
+    initIfMissing: options.initIfMissing, excludePatternsText: options.excludePatterns.join(', '),
+    excludeExtensionsText: options.excludeExtensions.join(', '), excludeIfPresentText: options.excludeIfPresent.join(', '),
+    excludeLargerThan: options.excludeLargerThan, excludeCaches: options.excludeCaches, excludeCloudFiles: options.excludeCloudFiles,
+    oneFileSystem: options.oneFileSystem, useFsSnapshot: options.useFsSnapshot, compression: options.compression,
+    uploadLimitKB: options.uploadLimitKB, downloadLimitKB: options.downloadLimitKB, readConcurrency: options.readConcurrency,
+    host: options.host, dryRun: options.dryRun,
+    notifyChannelIds: notify.enabled ? [...notify.channelIds] : [],
+    notifyOnSuccess: notify.enabled ? notify.events.includes('backup_success') : defaultBuilderForm.notifyOnSuccess,
+    notifyOnBackupFailed: notify.enabled ? notify.events.includes('backup_failed') : defaultBuilderForm.notifyOnBackupFailed,
+    notifyOnPruneFailed: notify.enabled ? notify.events.includes('forget_prune_failed') : defaultBuilderForm.notifyOnPruneFailed
+  })
+  errorMessage.value = ''
+  feedback.value = ''
+  void nextTick(() => scriptHeading.value?.focus())
+}
+
+function editSavedScript(item: SavedScript) {
+  editingScriptId.value = item.id
+  editingLegacyFile.value = ''
+  applyScriptInput(item.input)
+  selectGeneratedFile(item.files[0], item.id)
+}
+
+function editLegacyScript(file: SavedGeneratedFile) {
+  const input = legacyScriptInputs.value.get(file.name)
+  if (!input) return
+  editingScriptId.value = ''
+  editingLegacyFile.value = file.name
+  applyScriptInput(input)
+  selectGeneratedFile(file)
+}
+
 async function submitGenerate() {
+  if (pending.value === 'generate') return
+  const id = editingScriptId.value
+  const update = !!id
+  if (update && !window.confirm(t('app.confirmRegenerateScript'))) return
   pending.value = 'generate'
   errorMessage.value = ''
   feedback.value = ''
   try {
-    const includeNotify = !builderForm.restoreMode && builderForm.scriptType !== 'cron' && builderForm.notifyChannelIds.length > 0
-    const result = await generateScript({
+    const selectedChannels = builderForm.notifyChannelIds.filter((id) => notifications.value.some((item) => item.id === id))
+    const includeNotify = !builderForm.restoreMode && builderForm.scriptType !== 'cron' && selectedChannels.length > 0
+    const input: ScriptGenerateInput = {
       repositoryId: builderForm.repositoryId,
       scriptType: builderForm.restoreMode && builderForm.scriptType === 'cron' ? 'python' : builderForm.scriptType,
       secretMode: builderForm.secretMode,
@@ -751,12 +893,13 @@ async function submitGenerate() {
       notify: {
         enabled: includeNotify,
         channel: '',
-        channelIds: includeNotify ? [...builderForm.notifyChannelIds] : [],
+        channelIds: includeNotify ? selectedChannels : [],
         events: includeNotify ? notifyEvents.value : []
       }
-    })
-    saveGeneratedFiles(result.files)
-    feedback.value = t('app.copied')
+    }
+    const result = await generateScript(input)
+    saveGeneratedScript(id, input, result.files)
+    feedback.value = t(update ? 'app.savedScriptUpdated' : 'app.copied')
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : String(error)
   } finally {
@@ -939,8 +1082,15 @@ function downloadGeneratedFile(file: GeneratedFile, delay = 0) {
   downloadTextFile(file.name, file.content, type, delay)
 }
 
-function downloadGeneratedFiles() {
-  generatedFiles.value.forEach((file, index) => downloadGeneratedFile(file, index * 250))
+function downloadGeneratedFiles(files: GeneratedFile[]) {
+  files.forEach((file, index) => downloadGeneratedFile(file, index * 250))
+}
+
+function downloadAllScripts() {
+  downloadGeneratedFiles([
+    ...savedScripts.value.flatMap((script) => script.files),
+    ...generatedFiles.value
+  ])
 }
 
 async function exportSettings() {
@@ -958,7 +1108,13 @@ async function exportSettings() {
   try {
     const client: ClientConfigExport = {
       generatedFiles: generatedFiles.value,
-      selectedGeneratedFileName: selectedGeneratedFileName.value,
+      savedScripts: savedScripts.value.map((script) => ({
+        ...script,
+        repositoryName: repositories.value.find((item) => item.id === script.input.repositoryId)?.name || '',
+        input: { ...script.input, repositoryId: repositories.value.some((item) => item.id === script.input.repositoryId) ? script.input.repositoryId : '' }
+      })),
+      scriptNotificationRefs: Object.fromEntries(notifications.value.map((item) => [item.id, { name: item.name, type: item.type }])),
+      selectedGeneratedFileName: selectedFile.value?.scriptId === '' ? selectedFile.value.name : '',
       theme: theme.value,
       locale: locale.value
     }
@@ -1023,16 +1179,23 @@ async function importSettings(event: Event) {
 
 function applyClientConfig(client?: ClientConfigExport) {
   if (!client) return
-  if (Array.isArray(client.generatedFiles)) {
-    generatedFiles.value = client.generatedFiles.filter((file) => file.name && typeof file.content === 'string').map((file) => ({
-      name: file.name,
-      language: file.language || 'text',
-      content: file.content,
-      savedAt: file.savedAt || new Date().toISOString()
+  if (Array.isArray(client.generatedFiles)) storeLegacyFiles(readLegacyFiles(client.generatedFiles))
+  if (Array.isArray(client.savedScripts)) {
+    storeScripts(readSavedScripts(client.savedScripts).map((script) => {
+      const repo = repositories.value.find((item) => item.name === script.repositoryName)
+      const channelIds = script.input.notify.channelIds.map((id) => {
+        const reference = Object.hasOwn(client.scriptNotificationRefs || {}, id) ? client.scriptNotificationRefs?.[id] : undefined
+        return notifications.value.find((item) => item.name === reference?.name && item.type === reference.type)?.id || id
+      })
+      return { ...script, input: { ...script.input, repositoryId: repo?.id || script.input.repositoryId, notify: { ...script.input.notify, channelIds } } }
     }))
-    selectedGeneratedFileName.value = generatedFiles.value.some((file) => file.name === client.selectedGeneratedFileName) ? client.selectedGeneratedFileName || '' : generatedFiles.value[0]?.name || ''
-    persistGeneratedFiles()
+  } else if (Array.isArray(client.generatedFiles)) {
+    storeScripts([])
   }
+  resetScriptEditor()
+  const selectedLegacyFile = generatedFiles.value.find((file) => file.name === client.selectedGeneratedFileName)
+  if (selectedLegacyFile) selectGeneratedFile(selectedLegacyFile)
+  else selectFallbackFile()
   if (client.theme === 'dark' || client.theme === 'light') {
     theme.value = client.theme
     applyTheme(theme.value)
@@ -1105,6 +1268,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   if (snapshotDeletionTimer) window.clearTimeout(snapshotDeletionTimer)
+  logRequest?.abort()
   window.removeEventListener('popstate', handlePopState)
   if (logRefreshTimer) {
     window.clearInterval(logRefreshTimer)
@@ -1192,22 +1356,26 @@ onUnmounted(() => {
       </section>
 
       <section v-if="activeView === 'repositories'" class="repositories-page">
-        <form class="card repository-form" @submit.prevent="submitRepository">
-          <div class="section-title"><p class="eyebrow">backend</p><h2>{{ t('app.newRepository') }}</h2></div>
-          <label>{{ t('app.repositoryName') }}<input v-model="repositoryForm.name" required placeholder="joplin-r2" /></label>
-          <label>{{ t('app.backend') }}
-            <select v-model="repositoryForm.backend">
+        <form class="card repository-form" aria-labelledby="repository-form-title" @submit.prevent="submitRepository">
+          <div class="section-title"><p class="eyebrow">backend</p><h2 id="repository-form-title">{{ editingRepository ? t('app.editRepository') : t('app.newRepository') }}</h2></div>
+          <label>{{ t('app.repositoryName') }}<input ref="repositoryNameInput" v-model="repositoryForm.name" required placeholder="joplin-r2" /></label>
+          <div class="field-stack"><label for="repository-backend">{{ t('app.backend') }}</label>
+            <select id="repository-backend" :value="repositoryForm.backend" :disabled="pending === 'repository'" @change="changeRepositoryBackend(($event.target as HTMLSelectElement).value)">
               <option v-for="backend in backends" :key="backend.id" :value="backend.id">{{ backend.name }}</option>
             </select>
-          </label>
+          </div>
           <label>{{ t('app.repoUrl') }}<input v-model="repositoryForm.repoUrl" required /></label>
           <p v-if="activeBackend" class="hint">{{ t('app.repoUrlExamplePrefix') }}{{ activeBackend.repoExample }}{{ t('app.repoUrlExampleSuffix') }} <code>&lt;r2_s3_api&gt;</code>, <code>&lt;bucket&gt;</code>, <code>&lt;prefix&gt;</code>.</p>
-          <label>{{ t('app.resticPassword') }}<input v-model="repositoryForm.password" required type="password" /></label>
+          <label>{{ t('app.resticPassword') }}<input v-model="repositoryForm.password" :required="!keepRepositoryCredentials" type="password" autocomplete="new-password" /></label>
+          <p v-if="editingRepository" class="hint">{{ t(keepRepositoryCredentials ? 'app.keepRepositoryCredentials' : 'app.changeRepositoryBackendHint') }}</p>
           <div v-if="activeBackend?.fields.length" class="variable-box">
             <label v-for="field in activeBackend.fields" :key="field">{{ field }}<input v-model="repositoryForm.variables[field]" :type="field.includes('secret') || field.includes('key') ? 'password' : 'text'" /></label>
           </div>
           <label>{{ t('app.description') }}<textarea v-model="repositoryForm.description" rows="3"></textarea></label>
-          <button class="primary" type="submit" :disabled="pending === 'repository'">{{ t('app.save') }}</button>
+          <div class="action-row">
+            <button class="primary" type="submit" :disabled="pending === 'repository'">{{ editingRepository ? t('app.saveChanges') : t('app.save') }}</button>
+            <button v-if="editingRepository" class="ghost" type="button" :disabled="pending === 'repository'" @click="resetRepositoryForm">{{ t('app.cancelEdit') }}</button>
+          </div>
         </form>
         <section class="repo-list">
           <div class="section-toolbar">
@@ -1224,7 +1392,7 @@ onUnmounted(() => {
               <p class="repo-url">{{ repository.repoUrl }}</p>
               <p :class="['check-line', checkClass(repository)]">{{ checkText(repository) }}</p>
               <p v-if="repository.description" class="muted">{{ repository.description }}</p>
-              <div class="card-actions"><button class="ghost" type="button" :disabled="pending === `detect-repository-${repository.id}`" @click.stop="detectRepository(repository)">{{ pending === `detect-repository-${repository.id}` ? t('app.checking') : t('app.detect') }}</button><button class="ghost" type="button" @click.stop="openRepositorySnapshots(repository)">{{ t('app.snapshots') }}</button><button class="ghost" type="button" @click.stop="deleteRepository(repository)">{{ t('app.delete') }}</button></div>
+              <div class="card-actions"><button class="ghost" type="button" :disabled="pending === `detect-repository-${repository.id}`" @click.stop="detectRepository(repository)">{{ pending === `detect-repository-${repository.id}` ? t('app.checking') : t('app.detect') }}</button><button class="ghost" type="button" @click.stop="openRepositorySnapshots(repository)">{{ t('app.snapshots') }}</button><button class="ghost" type="button" :disabled="pending === 'repository'" @click.stop="editRepository(repository)">{{ t('app.edit') }}</button><button class="ghost" type="button" :disabled="pending === 'repository'" @click.stop="deleteRepository(repository)">{{ t('app.delete') }}</button></div>
             </article>
             <p v-if="repositories.length === 0" class="empty-state">{{ t('app.noRepositories') }}</p>
           </div>
@@ -1232,11 +1400,14 @@ onUnmounted(() => {
       </section>
 
       <section v-if="activeView === 'builder'" class="script-generator">
-        <form class="config-panel" @submit.prevent="submitGenerate">
-          <div class="section-title"><p class="eyebrow">script</p><h2>{{ builderForm.restoreMode ? t('app.generateRestoreScript') : t('app.generateBackupScript') }}</h2><p>{{ builderForm.restoreMode ? t('app.generateRestoreScriptHint') : t('app.generateScriptHint') }}</p></div>
-          <label>{{ t('app.targetRepository') }}<select v-model="builderForm.repositoryId" required><option value="" disabled>{{ t('app.selectRepository') }}</option><option v-for="repository in repositories" :key="repository.id" :value="repository.id">{{ repository.name }} ({{ repository.backend }})</option></select></label>
+        <form class="config-panel" aria-labelledby="script-form-title" @submit.prevent="submitGenerate">
+          <div class="section-title"><p class="eyebrow">script</p><h2 id="script-form-title" ref="scriptHeading" tabindex="-1">{{ editingScriptId || editingLegacyFile ? t('app.editScriptSettings') : builderForm.restoreMode ? t('app.generateRestoreScript') : t('app.generateBackupScript') }}</h2><p>{{ builderForm.restoreMode ? t('app.generateRestoreScriptHint') : t('app.generateScriptHint') }}</p></div>
+          <p v-if="editingLegacyFile" class="hint">{{ t('app.legacyScriptEditHint') }}</p>
+          <p v-else-if="editingScriptId" class="hint">{{ t('app.regenerateScriptHint') }}</p>
+          <p v-if="(editingScriptId || editingLegacyFile) && !builderForm.repositoryId" class="warning">{{ t('app.selectSavedScriptRepository') }}</p>
+          <div class="field-stack"><label for="script-repository">{{ t('app.targetRepository') }}</label><select id="script-repository" v-model="builderForm.repositoryId" required><option value="" disabled>{{ t('app.selectRepository') }}</option><option v-for="repository in repositories" :key="repository.id" :value="repository.id">{{ repository.name }} ({{ repository.backend }})</option></select></div>
           <div class="field-grid compact">
-            <label>{{ t('app.scriptType') }}<select v-model="builderForm.scriptType"><option v-for="type in scriptTypeOptions" :key="type" :value="type">{{ type }}</option></select></label>
+            <div class="field-stack"><label for="script-type">{{ t('app.scriptType') }}</label><select id="script-type" v-model="builderForm.scriptType"><option v-for="type in scriptTypeOptions" :key="type" :value="type">{{ type }}</option></select></div>
             <label>{{ t('app.secretMode') }}<select v-model="builderForm.secretMode"><option value="inline">{{ t('app.inlineReady') }}</option><option value="placeholder">{{ t('app.placeholder') }}</option></select></label>
           </div>
           <label class="checkbox mode-switch"><input v-model="builderForm.restoreMode" type="checkbox" /> {{ t('app.restoreMode') }}</label>
@@ -1300,6 +1471,7 @@ onUnmounted(() => {
               <div class="checkbox-grid">
                 <label v-for="channel in notifications" :key="channel.id" class="checkbox"><input v-model="builderForm.notifyChannelIds" type="checkbox" :value="channel.id" /> {{ channel.name }} · {{ channel.type }}</label>
               </div>
+              <p v-if="missingScriptNotifications.length" class="warning">{{ t('app.missingScriptNotifications') }}</p>
               <p v-if="notifications.length === 0" class="hint">{{ t('app.addNotificationFirst') }}</p>
               <div class="checkbox-grid">
                 <label class="checkbox"><input v-model="builderForm.notifyOnSuccess" type="checkbox" /> {{ t('app.successNotification') }}</label>
@@ -1308,24 +1480,57 @@ onUnmounted(() => {
               </div>
             </div>
           </details>
-          <button class="primary submit-btn" type="submit" :disabled="pending === 'generate' || repositories.length === 0">{{ pending === 'generate' ? t('app.generating') : t('app.generate') }}</button>
+          <div class="action-row submit-btn">
+            <button class="primary" type="submit" :disabled="pending === 'generate' || repositories.length === 0">{{ pending === 'generate' ? t('app.generating') : editingScriptId ? t('app.saveRegeneratedScript') : editingLegacyFile ? t('app.saveLegacyScriptCopy') : t('app.generate') }}</button>
+            <button v-if="editingScriptId || editingLegacyFile" class="ghost" type="button" :disabled="pending === 'generate'" @click="resetScriptEditor">{{ t('app.cancelEdit') }}</button>
+          </div>
         </form>
 
         <section class="code-panel">
-          <textarea v-if="selectedGeneratedFile" class="code-editor" :value="selectedGeneratedFile.content" spellcheck="false" @input="updateGeneratedFileContent(($event.target as HTMLTextAreaElement).value)"></textarea>
+          <div v-if="selectedGeneratedFile" class="code-file-toolbar action-row">
+            <code>{{ selectedGeneratedFile.name }}</code>
+            <button class="ghost" type="button" @click="downloadGeneratedFile(selectedGeneratedFile)">{{ t('app.download') }}</button>
+          </div>
+          <textarea v-if="selectedGeneratedFile" class="code-editor" :aria-label="selectedGeneratedFile.name" :value="selectedGeneratedFile.content" :readonly="pending === 'generate'" spellcheck="false" @input="updateGeneratedFileContent(($event.target as HTMLTextAreaElement).value)"></textarea>
           <div v-else class="empty-state">{{ t('app.generatedFileEmptyHint') }}</div>
         </section>
 
         <section class="generated-list-panel">
-          <div class="section-toolbar"><div><p class="eyebrow">generated</p><h2>{{ t('app.generatedScripts') }}</h2></div><div class="action-row"><button v-if="generatedFiles.length" class="ghost" type="button" @click="clearGeneratedFiles">{{ t('app.clear') }}</button><button v-if="generatedFiles.length" class="primary" type="button" @click="downloadGeneratedFiles">{{ t('app.downloadAll') }}</button></div></div>
-          <div class="generated-file-grid">
-            <article v-for="file in generatedFiles" :key="file.name" :class="['generated-file-card', { active: selectedGeneratedFile?.name === file.name }]">
-              <button type="button" @click="selectGeneratedFile(file)"><span>{{ file.name }}</span><small>{{ formatDate(file.savedAt) }}</small></button>
-              <button class="ghost" type="button" @click="downloadGeneratedFile(file)">{{ t('app.download') }}</button>
-              <button class="ghost" type="button" @click="deleteGeneratedFile(file)">{{ t('app.delete') }}</button>
+          <div class="section-toolbar">
+            <div><p class="eyebrow">generated</p><h2>{{ t('app.generatedScripts') }}</h2><p class="hint">{{ t('app.savedScriptsHint') }}</p></div>
+            <div v-if="savedScripts.length || generatedFiles.length" class="action-row">
+              <button class="ghost" type="button" :disabled="pending === 'generate'" @click="clearGeneratedFiles">{{ t('app.clear') }}</button>
+              <button class="primary" type="button" @click="downloadAllScripts">{{ t('app.downloadAll') }}</button>
+            </div>
+          </div>
+          <div v-if="savedScripts.length" class="generated-file-grid">
+            <article v-for="script in savedScripts" :key="script.id" :class="['saved-script-card', { active: editingScriptId === script.id }]">
+              <div class="card-head"><strong>{{ repositories.find((item) => item.id === script.input.repositoryId)?.name || script.repositoryName || t('app.selectRepository') }}</strong><small>{{ script.input.scriptType }} · {{ t(script.input.mode === 'restore' ? 'app.restoreMode' : 'app.scriptBackupMode') }}</small></div>
+              <p class="hint script-target">{{ script.input.mode === 'restore' ? script.input.restore.targetDir : script.input.sourceDirs.join(', ') }}</p>
+              <div class="tabs">
+                <button v-for="file in script.files" :key="file.name" type="button" :aria-pressed="selectedFile?.scriptId === script.id && selectedFile?.name === file.name" @click="selectGeneratedFile(file, script.id)">{{ file.name }}</button>
+              </div>
+              <div class="action-row">
+                <button class="ghost" type="button" :disabled="pending === 'generate'" @click="editSavedScript(script)">{{ t('app.editScriptSettings') }}</button>
+                <button class="ghost" type="button" @click="downloadGeneratedFiles(script.files)">{{ t('app.download') }}</button>
+                <button class="ghost" type="button" :disabled="pending === 'generate'" @click="deleteSavedScript(script)">{{ t('app.delete') }}</button>
+              </div>
             </article>
           </div>
-          <p v-if="generatedFiles.length === 0" class="empty-state">{{ t('app.noGeneratedFiles') }}</p>
+          <template v-if="generatedFiles.length">
+            <h3>{{ t('app.legacyGeneratedFiles') }}</h3>
+            <div class="generated-file-grid">
+              <article v-for="file in generatedFiles" :key="file.name" :class="['generated-file-card', { active: selectedFile?.scriptId === '' && selectedFile?.name === file.name }]">
+                <button type="button" @click="selectGeneratedFile(file)"><span>{{ file.name }}</span><small>{{ formatDate(file.savedAt) }}</small></button>
+                <div class="action-row">
+                  <button v-if="legacyScriptInputs.get(file.name)" class="ghost" type="button" :disabled="pending === 'generate'" @click="editLegacyScript(file)">{{ t('app.editScriptSettings') }}</button>
+                  <button class="ghost" type="button" @click="downloadGeneratedFile(file)">{{ t('app.download') }}</button>
+                  <button class="ghost" type="button" :disabled="pending === 'generate'" @click="deleteGeneratedFile(file)">{{ t('app.delete') }}</button>
+                </div>
+              </article>
+            </div>
+          </template>
+          <p v-if="!savedScripts.length && !generatedFiles.length" class="empty-state">{{ t('app.noGeneratedFiles') }}</p>
         </section>
       </section>
 
@@ -1423,16 +1628,43 @@ onUnmounted(() => {
         </form>
 
         <article v-if="activeSettingsSection === 'logs'" class="card settings-panel log-panel">
-          <div class="section-title"><p class="eyebrow">logs</p><h2>{{ t('app.systemLogs') }}</h2><p>{{ t('app.systemLogsHint') }}</p></div>
-          <div class="log-toolbar">
-            <label>{{ t('app.keyword') }}<input v-model="logKeyword" :placeholder="t('app.logKeywordPlaceholder')" /></label>
-            <label class="checkbox log-autorefresh"><input v-model="logAutoRefresh" type="checkbox" @change="syncLogAutoRefresh" /> {{ t('app.autoRefresh') }}</label>
-            <button class="ghost" type="button" :disabled="pending === 'logs-refresh'" @click="refreshLogs">{{ pending === 'logs-refresh' ? t('app.refreshing') : t('app.refreshLogs') }}</button>
-            <button class="ghost" type="button" :disabled="pending === 'logs-clear'" @click="clearRuntimeLogs">{{ pending === 'logs-clear' ? t('app.processing') : t('app.clearLogs') }}</button>
+          <div class="section-title"><p class="eyebrow">logs</p><h2 id="audit-heading">{{ t('app.systemLogs') }}</h2><p>{{ t('app.systemLogsHint') }}</p></div>
+          <form class="log-toolbar" role="search" aria-labelledby="audit-heading" action="/settings" @submit.prevent="loadLogPage([0], { ...logFilters })">
+            <label for="audit-query">{{ t('app.keyword') }}<input id="audit-query" v-model="logFilters.query" name="query" type="search" maxlength="200" spellcheck="false" :placeholder="t('app.logKeywordPlaceholder')" /></label>
+            <div class="audit-filter">
+              <label for="audit-category">{{ t('app.logCategory') }}</label>
+              <select id="audit-category" v-model="logFilters.category" name="category">
+                <option value="">{{ t('app.logAll') }}</option>
+                <option v-for="category in logCategories" :key="category" :value="category">{{ t(`app.logCategories.${category}`) }}</option>
+              </select>
+            </div>
+            <div class="audit-filter">
+              <label for="audit-status">{{ t('app.logStatus') }}</label>
+              <select id="audit-status" v-model="logFilters.status" name="status">
+                <option value="">{{ t('app.logAll') }}</option>
+                <option v-for="status in logStatuses" :key="status" :value="status">{{ t(`app.logStatuses.${status}`) }}</option>
+              </select>
+            </div>
+            <button class="ghost" type="submit" :disabled="logLoading">{{ t('app.searchLogs') }}</button>
+          </form>
+          <div class="action-row">
+            <label class="checkbox"><input v-model="logAutoRefresh" type="checkbox" @change="syncLogAutoRefresh" /> {{ t('app.logAutoRefresh') }}</label>
+            <button class="ghost" type="button" :disabled="logLoading || logCursors.length <= 1" @click="loadLogPage(logCursors.slice(0, -1))">{{ t('app.previousPage') }}</button>
+            <span class="page-indicator" aria-live="polite">{{ logCursors.length }}</span>
+            <button class="ghost" type="button" :disabled="logLoading || !nextLogCursor" @click="loadLogPage([...logCursors, nextLogCursor])">{{ t('app.nextPage') }}</button>
           </div>
-          <section class="log-viewer">
-            <div v-for="entry in displayedLogEntries" :key="entry.id" class="log-line"><time>{{ formatDate(entry.time) }}</time><span>{{ entry.message }}</span></div>
-            <p v-if="displayedLogEntries.length === 0" class="empty-state">{{ t('app.noLogs') }}</p>
+          <p v-if="logError" class="warning" role="alert">{{ logError }}</p>
+          <section class="log-viewer" :aria-busy="logLoading" aria-labelledby="audit-heading">
+            <div v-for="entry in logEntries" :key="entry.id" class="log-line">
+              <time :datetime="entry.time">{{ formatDate(entry.time) }}</time>
+              <div class="log-details">
+                <strong :class="['log-status', { 'log-failed': entry.status === 'failed' }]">{{ t(`app.logStatuses.${entry.status}`) }}</strong>
+                <span>{{ t(`app.logCategories.${entry.category}`) }}</span>
+                <code>{{ entry.action }}</code>
+                <p v-if="entry.message">{{ entry.message }}</p>
+              </div>
+            </div>
+            <p v-if="!logLoading && !logError && !logEntries.length" class="empty-state">{{ t('app.noLogs') }}</p>
           </section>
         </article>
       </section>

@@ -34,6 +34,12 @@ type snapshotDeletions struct {
 	jobs   map[string]snapshotDeletion
 	active map[string]string
 	run    func(context.Context, string, []string, []string) error
+	audit  *applog.Store
+}
+
+type deletionTarget struct {
+	id, name string
+	clearAll bool
 }
 
 func newSnapshotDeletions() *snapshotDeletions {
@@ -55,7 +61,7 @@ func runSnapshotDeletionCommand(ctx context.Context, repo string, env, args []st
 	return command.Run()
 }
 
-func (m *snapshotDeletions) start(parent context.Context, repositoryID, repo string, env, snapshotIDs []string, prepare func(context.Context) error, verify ...func(context.Context) error) (snapshotDeletion, error) {
+func (m *snapshotDeletions) start(parent context.Context, target deletionTarget, repo string, env, snapshotIDs []string, prepare func(context.Context) error, verify ...func(context.Context) error) (snapshotDeletion, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, busy := m.active[repo]; busy {
@@ -75,7 +81,7 @@ func (m *snapshotDeletions) start(parent context.Context, repositoryID, repo str
 	if err != nil {
 		return snapshotDeletion{}, err
 	}
-	job := snapshotDeletion{ID: id, RepositoryID: repositoryID, Status: "verifying", Count: len(snapshotIDs), CreatedAt: time.Now().UTC()}
+	job := snapshotDeletion{ID: id, RepositoryID: target.id, Status: "verifying", Count: len(snapshotIDs), CreatedAt: time.Now().UTC()}
 	m.jobs[id] = job
 	m.active[repo] = id
 	snapshotIDs = append([]string(nil), snapshotIDs...)
@@ -84,6 +90,15 @@ func (m *snapshotDeletions) start(parent context.Context, repositoryID, repo str
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), time.Hour)
 	go func() {
 		defer cancel()
+		action := "delete_snapshots"
+		if target.clearAll {
+			action = "clear_snapshots"
+		}
+		record := func(status, stage string, forgotten bool, message string) {
+			m.audit.Record("snapshot", action, status, "job_id", id, "repository_id", target.id, "repository", target.name,
+				"count", strconv.Itoa(job.Count), "stage", stage, "forgotten", strconv.FormatBool(forgotten), "summary", message)
+		}
+		record("started", "verify_selection", false, "")
 		update := func(status string, forgotten bool, message string) {
 			m.mu.Lock()
 			current := m.jobs[id]
@@ -94,30 +109,38 @@ func (m *snapshotDeletions) start(parent context.Context, repositoryID, repo str
 		defer func() { m.mu.Lock(); delete(m.active, repo); m.mu.Unlock() }()
 		if prepare != nil {
 			if err := prepare(ctx); err != nil {
-				update("failed", false, "快照列表已变化或无法读取，请刷新后重试；未执行删除。")
+				const summary = "快照列表已变化或无法读取，请刷新后重试；未执行删除。"
+				record("failed", "verify_selection", false, summary)
+				update("failed", false, summary)
 				return
 			}
 		}
 		update("forgetting", false, "")
 		if err := m.run(ctx, repo, env, append([]string{"forget"}, snapshotIDs...)); err != nil {
-			update("failed", false, "删除未完成，可能已删除部分快照；请刷新列表并检查仓库锁。")
+			const summary = "删除未完成，可能已删除部分快照；请刷新列表并检查仓库锁。"
+			record("failed", "forget", false, summary)
+			update("failed", false, summary)
 			return
 		}
 		update("pruning", true, "")
 		// Manual deletion is an explicit request to reclaim space. restic's default
 		// --max-unused 5% keeps partly used packs, so repack them all instead.
 		if err := m.run(ctx, repo, env, []string{"prune", "--max-unused", "0"}); err != nil {
-			update("failed", true, "快照已删除，但空间清理失败；请检查仓库锁并补跑 prune。")
+			const summary = "快照已删除，但空间清理失败；请检查仓库锁并补跑 prune。"
+			record("failed", "prune", true, summary)
+			update("failed", true, summary)
 			return
 		}
 		for _, check := range verify {
 			if err := check(ctx); err != nil {
-				update("failed", true, "已删除所选快照并清理空间，但仓库出现了新快照或无法核验；未确认清空，请刷新列表。")
+				const summary = "已删除所选快照并清理空间，但仓库出现了新快照或无法核验；未确认清空，请刷新列表。"
+				record("failed", "verify_result", true, summary)
+				update("failed", true, summary)
 				return
 			}
 		}
+		record("success", "complete", true, "")
 		update("succeeded", true, "")
-		applog.Operation("delete_snapshots", "repository_id", repositoryID, "count", strconv.Itoa(len(snapshotIDs)))
 	}()
 	return job, nil
 }
@@ -189,6 +212,7 @@ func (s server) deleteSnapshots(c *gin.Context) {
 		s.handleRepositoryError(c, err)
 		return
 	}
+	setAuditTarget(c, repository.ID, repository.Name)
 	if !validateSnapshotDeletion(request, repository.Name) {
 		fail(c, http.StatusBadRequest, "INVALID_SNAPSHOT_SELECTION", "请选择有效快照；清空仓库必须输入完整仓库名确认。")
 		return
@@ -221,7 +245,7 @@ func (s server) deleteSnapshots(c *gin.Context) {
 		}
 		return nil
 	}
-	job, err := s.deletions.start(c.Request.Context(), repository.ID, repo, env, request.SnapshotIDs, prepare, verify)
+	job, err := s.deletions.start(c.Request.Context(), deletionTarget{id: repository.ID, name: repository.Name, clearAll: request.ClearAll}, repo, env, request.SnapshotIDs, prepare, verify)
 	if errors.Is(err, errSnapshotDeletionBusy) {
 		fail(c, http.StatusConflict, "SNAPSHOT_DELETE_BUSY", "该仓库已有删除或清理任务，请等待完成。")
 		return

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/urestic/urestic/backend/internal/applog"
 	"github.com/urestic/urestic/backend/internal/auth"
 	"github.com/urestic/urestic/backend/internal/config"
 	"github.com/urestic/urestic/backend/internal/db"
@@ -138,7 +139,7 @@ func TestSnapshotDeletionHTTPWithRealRestic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	protected := NewRouter(cfg, store, notifications.NewStore(database), settings.NewStore(database), secretManager, authManager)
+	protected := NewRouter(cfg, store, notifications.NewStore(database), settings.NewStore(database), secretManager, authManager, applog.NewStore(database))
 	for _, path := range []string{"/api/v1/snapshots/delete", "/api/v1/snapshot-deletions/" + job.ID} {
 		method := "GET"
 		if path == "/api/v1/snapshots/delete" {

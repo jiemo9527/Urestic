@@ -27,5 +27,6 @@ func okStatus(c *gin.Context, status int, data any) {
 }
 
 func fail(c *gin.Context, status int, code string, message string) {
+	c.Set(auditErrorCode, code)
 	c.JSON(status, response{Success: false, Error: &err{Code: code, Message: message}})
 }

@@ -39,6 +39,7 @@ type server struct {
 	secrets   *secrets.Manager
 	auth      *auth.Manager
 	deletions *snapshotDeletions
+	audit     *applog.Store
 }
 
 type loginRequest struct {
@@ -145,10 +146,12 @@ type resticSnapshot struct {
 	Parent         string   `json:"parent"`
 }
 
-func NewRouter(cfg config.Config, repoStore *repositories.Store, notificationStore *notifications.Store, settingsStore *settings.Store, secretManager *secrets.Manager, authManager *auth.Manager) *gin.Engine {
-	s := server{cfg: cfg, repos: repoStore, notify: notificationStore, settings: settingsStore, secrets: secretManager, auth: authManager, deletions: newSnapshotDeletions()}
+func NewRouter(cfg config.Config, repoStore *repositories.Store, notificationStore *notifications.Store, settingsStore *settings.Store, secretManager *secrets.Manager, authManager *auth.Manager, audit *applog.Store) *gin.Engine {
+	s := server{cfg: cfg, repos: repoStore, notify: notificationStore, settings: settingsStore, secrets: secretManager, auth: authManager, deletions: newSnapshotDeletions(), audit: audit}
+	s.deletions.audit = audit
 	r := gin.New()
-	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{"/api/v1/settings/logs"}}), gin.Recovery())
+	r.HandleMethodNotAllowed = true
+	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{auditPath}, Formatter: accessLog}), s.auditFailures, gin.CustomRecoveryWithWriter(nil, recoverRequest))
 	if err := r.SetTrustedProxies(nil); err != nil {
 		panic(err)
 	}
@@ -197,7 +200,6 @@ func NewRouter(cfg config.Config, repoStore *repositories.Store, notificationSto
 		protected.POST("/settings/import", s.importConfig)
 		protected.POST("/settings/password", s.changePassword)
 		protected.GET("/settings/logs", s.listLogs)
-		protected.DELETE("/settings/logs", s.clearLogs)
 		protected.GET("/settings/rclone", s.rcloneStatus)
 		protected.POST("/settings/rclone/update", s.updateRclone)
 		protected.POST("/settings/rclone/import-config", s.importRcloneConfig)
@@ -233,17 +235,18 @@ func (s server) login(c *gin.Context) {
 	}
 	result, authenticated := s.auth.Login(c.Request.Context(), strings.TrimSpace(request.Username), request.Password)
 	if !authenticated {
-		applog.Operation("login_failed", "username", strings.TrimSpace(request.Username), "remote", c.ClientIP())
 		fail(c, http.StatusUnauthorized, "INVALID_CREDENTIALS", "管理员账号或密码错误。")
 		return
 	}
-	applog.Operation("login_success", "username", result.User.Username, "remote", c.ClientIP())
+	s.audit.Record("security", "login_success", "success", "username", result.User.Username, "remote", c.ClientIP())
 	setSessionCookie(c, result.Token, int(s.auth.TTL().Seconds()))
 	ok(c, result)
 }
 
 func (s server) logout(c *gin.Context) {
-	applog.Operation("logout", "remote", c.ClientIP())
+	if user, valid := s.auth.VerifyToken(extractToken(c)); s.auth.Enabled() && valid {
+		s.audit.Record("security", "logout", "success", "username", user.Username, "remote", c.ClientIP())
+	}
 	setSessionCookie(c, "", -1)
 	ok(c, gin.H{"loggedOut": true})
 }
@@ -292,7 +295,7 @@ func (s server) updateRclone(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "RCLONE_UPDATE_FAILED", limitText(message, 2000))
 		return
 	}
-	applog.Operation("rclone_update", "status", "success")
+	s.audit.Record("settings", "rclone_update", "success")
 	ok(c, gin.H{"updated": true, "output": limitText(strings.TrimSpace(stdout.String()+"\n"+stderr.String()), 4000), "status": s.rcloneStatusData(c.Request.Context())})
 }
 
@@ -323,7 +326,7 @@ func (s server) importRcloneConfig(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "RCLONE_IMPORT_WRITE_FAILED", "rclone.conf 写入失败。")
 		return
 	}
-	applog.Operation("rclone_import_config", "created_empty", strconv.FormatBool(len(content) == 0))
+	s.audit.Record("settings", "rclone_import_config", "success", "created_empty", strconv.FormatBool(len(content) == 0))
 	ok(c, gin.H{"imported": true, "createdEmpty": len(content) == 0, "status": s.rcloneStatusData(c.Request.Context())})
 }
 
@@ -498,7 +501,7 @@ func (s server) createRepository(c *gin.Context) {
 		s.handleRepositoryError(c, err)
 		return
 	}
-	applog.Operation("create_repository", "id", item.ID, "name", item.Name, "backend", item.Backend)
+	s.audit.Record("repository", "create_repository", "success", "id", item.ID, "name", item.Name, "backend", item.Backend)
 	okStatus(c, http.StatusCreated, item)
 }
 
@@ -508,27 +511,40 @@ func (s server) updateRepository(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON request body.")
 		return
 	}
-	params, code, message := s.repositoryParams(request)
-	if code != "" {
-		fail(c, http.StatusBadRequest, code, message)
-		return
-	}
-	item, err := s.repos.Update(c.Request.Context(), c.Param("id"), params)
+	ctx := c.Request.Context()
+	existing, err := s.repos.GetPrivate(ctx, c.Param("id"))
 	if err != nil {
 		s.handleRepositoryError(c, err)
 		return
 	}
-	applog.Operation("update_repository", "id", item.ID, "name", item.Name, "backend", item.Backend)
+	setAuditTarget(c, existing.ID, existing.Name)
+	params, code, message := s.buildRepositoryParams(request, &existing)
+	if code != "" {
+		fail(c, http.StatusBadRequest, code, message)
+		return
+	}
+	item, err := s.repos.Update(ctx, existing.ID, params)
+	if err != nil {
+		s.handleRepositoryError(c, err)
+		return
+	}
+	s.audit.Record("repository", "update_repository", "success", "id", item.ID, "name", item.Name, "backend", item.Backend)
 	ok(c, item)
 }
 
 func (s server) deleteRepository(c *gin.Context) {
-	id := c.Param("id")
-	if err := s.repos.Delete(c.Request.Context(), id); err != nil {
+	ctx := c.Request.Context()
+	item, err := s.repos.Get(ctx, c.Param("id"))
+	if err != nil {
 		s.handleRepositoryError(c, err)
 		return
 	}
-	applog.Operation("delete_repository", "id", id)
+	setAuditTarget(c, item.ID, item.Name)
+	if err := s.repos.Delete(ctx, item.ID); err != nil {
+		s.handleRepositoryError(c, err)
+		return
+	}
+	s.audit.Record("repository", "delete_repository", "success", "id", item.ID, "name", item.Name)
 	ok(c, gin.H{"deleted": true})
 }
 
@@ -543,6 +559,7 @@ func (s server) generateScript(c *gin.Context) {
 		s.handleRepositoryError(c, err)
 		return
 	}
+	setAuditTarget(c, repository.ID, repository.Name)
 	inline := strings.EqualFold(strings.TrimSpace(request.SecretMode), "inline")
 	variables := map[string]string{}
 	if inline {
@@ -572,11 +589,7 @@ func (s server) generateScript(c *gin.Context) {
 		request.Notify.Channels = channels
 	}
 	result := scriptgen.Generate(repository, request.Request)
-	mode := strings.TrimSpace(request.Mode)
-	if mode == "" {
-		mode = "backup"
-	}
-	applog.Operation("generate_script", "repository", repository.Name, "mode", mode, "type", request.ScriptType, "secret_mode", request.SecretMode, "source_count", strconv.Itoa(len(request.SourceDirs)), "tag_count", strconv.Itoa(len(request.Tags)), "notify", strconv.FormatBool(request.Notify.Enabled))
+	s.audit.Record("script", "generate_script", "success", "repository", repository.Name, "repository_id", repository.ID, "source_count", strconv.Itoa(len(request.SourceDirs)), "tag_count", strconv.Itoa(len(request.Tags)), "notify", strconv.FormatBool(request.Notify.Enabled))
 	ok(c, result)
 }
 
@@ -591,12 +604,13 @@ func (s server) listSnapshots(c *gin.Context) {
 		s.handleRepositoryError(c, err)
 		return
 	}
+	setAuditTarget(c, repository.ID, repository.Name)
 	items, err := s.querySnapshots(c.Request.Context(), repository)
 	if err != nil {
 		fail(c, http.StatusBadRequest, "SNAPSHOT_QUERY_FAILED", err.Error())
 		return
 	}
-	applog.Operation("query_snapshots", "repository", repository.Name, "count", strconv.Itoa(len(items)))
+	s.audit.Record("repository", "query_snapshots", "success", "repository", repository.Name, "count", strconv.Itoa(len(items)))
 	ok(c, gin.H{"items": items})
 }
 
@@ -626,10 +640,12 @@ func (s server) insights(c *gin.Context) {
 	for _, item := range repositories {
 		repository, err := s.repos.GetPrivate(c.Request.Context(), item.ID)
 		if err != nil {
+			s.audit.Record("repository", "query_insights", "failed", "repository_id", item.ID, "repository", item.Name, "code", "REPOSITORY_READ_FAILED")
 			continue
 		}
 		snapshots, err := s.querySnapshots(c.Request.Context(), repository)
 		if err != nil {
+			s.audit.Record("repository", "query_insights", "failed", "repository_id", item.ID, "repository", item.Name, "code", "SNAPSHOT_QUERY_FAILED")
 			failures = append(failures, gin.H{"repository": repository.Name, "error": err.Error()})
 			continue
 		}
@@ -696,7 +712,7 @@ func (s server) createNotification(c *gin.Context) {
 		s.handleNotificationError(c, err)
 		return
 	}
-	applog.Operation("create_notification", "id", item.ID, "name", item.Name, "type", item.Type)
+	s.audit.Record("notification", "create_notification", "success", "id", item.ID, "name", item.Name, "type", item.Type)
 	okStatus(c, http.StatusCreated, item)
 }
 
@@ -716,6 +732,7 @@ func (s server) updateNotification(c *gin.Context) {
 		fail(c, http.StatusBadRequest, code, message)
 		return
 	}
+	setAuditTarget(c, existing.ID, existing.Name)
 	for _, field := range params.SecretFields {
 		if params.Settings[field] == "" || params.Settings[field] == "********" {
 			params.Settings[field] = existing.Settings[field]
@@ -726,7 +743,7 @@ func (s server) updateNotification(c *gin.Context) {
 		s.handleNotificationError(c, err)
 		return
 	}
-	applog.Operation("update_notification", "id", item.ID, "name", item.Name, "type", item.Type)
+	s.audit.Record("notification", "update_notification", "success", "id", item.ID, "name", item.Name, "type", item.Type)
 	ok(c, item)
 }
 
@@ -736,6 +753,7 @@ func (s server) testNotification(c *gin.Context) {
 		s.handleNotificationError(c, err)
 		return
 	}
+	setAuditTarget(c, item.ID, item.Name)
 	settings, err := s.decryptNotificationSettings(item)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, "NOTIFICATION_TEST_FAILED", err.Error())
@@ -745,17 +763,23 @@ func (s server) testNotification(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "NOTIFICATION_TEST_FAILED", err.Error())
 		return
 	}
-	applog.Operation("test_notification", "id", item.ID, "name", item.Name, "type", item.Type)
+	s.audit.Record("notification", "test_notification", "success", "id", item.ID, "name", item.Name, "type", item.Type)
 	ok(c, gin.H{"tested": true})
 }
 
 func (s server) deleteNotification(c *gin.Context) {
-	id := c.Param("id")
-	if err := s.notify.Delete(c.Request.Context(), id); err != nil {
+	ctx := c.Request.Context()
+	item, err := s.notify.GetPrivate(ctx, c.Param("id"))
+	if err != nil {
 		s.handleNotificationError(c, err)
 		return
 	}
-	applog.Operation("delete_notification", "id", id)
+	setAuditTarget(c, item.ID, item.Name)
+	if err := s.notify.Delete(ctx, item.ID); err != nil {
+		s.handleNotificationError(c, err)
+		return
+	}
+	s.audit.Record("notification", "delete_notification", "success", "id", item.ID, "name", item.Name)
 	ok(c, gin.H{"deleted": true})
 }
 
@@ -798,7 +822,7 @@ func (s server) setDefaultVariables(c *gin.Context) {
 			return
 		}
 	}
-	applog.Operation("update_default_variables", "count", strconv.Itoa(len(values)))
+	s.audit.Record("settings", "update_default_variables", "success", "count", strconv.Itoa(len(values)))
 	s.getDefaultVariables(c)
 }
 
@@ -886,7 +910,7 @@ func (s server) exportConfig(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "CONFIG_EXPORT_FAILED", "恢复包加密失败。")
 		return
 	}
-	applog.Operation("export_config", "repositories", strconv.Itoa(len(repositoriesExport)), "notifications", strconv.Itoa(len(notificationsExport)), "rclone_included", strconv.FormatBool(rcloneConfig.Included), "encrypted", "true")
+	s.audit.Record("settings", "export_config", "success", "repositories", strconv.Itoa(len(repositoriesExport)), "notifications", strconv.Itoa(len(notificationsExport)), "rclone_included", strconv.FormatBool(rcloneConfig.Included), "encrypted", "true")
 
 	ok(c, pack)
 }
@@ -1048,8 +1072,8 @@ func (s server) importConfig(c *gin.Context) {
 			return
 		}
 	}
-	applog.Operation(
-		"import_config",
+	s.audit.Record(
+		"settings", "import_config", "success",
 		"format_version", strconv.Itoa(request.FormatVersion),
 		"repositories_created", strconv.Itoa(repositoriesCreated),
 		"repositories_updated", strconv.Itoa(repositoriesUpdated),
@@ -1138,25 +1162,26 @@ func (s server) changePassword(c *gin.Context) {
 		return
 	}
 	setSessionCookie(c, "", -1)
-	applog.Operation("change_password", "username", s.auth.Username())
+	s.audit.Record("security", "change_password", "success", "username", s.auth.Username())
 	ok(c, gin.H{"changed": true})
 }
 
-func (s server) listLogs(c *gin.Context) {
-	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "500"))
-	ok(c, gin.H{"items": applog.Default.Entries(c.Query("query"), limit)})
-}
-
-func (s server) clearLogs(c *gin.Context) {
-	applog.Operation("clear_logs")
-	applog.Default.Clear()
-	ok(c, gin.H{"cleared": true})
-}
-
 func (s server) repositoryParams(request repositoryRequest) (repositories.Params, string, string) {
+	return s.buildRepositoryParams(request, nil)
+}
+
+func (s server) buildRepositoryParams(request repositoryRequest, existing *repositories.Repository) (repositories.Params, string, string) {
 	backend := strings.TrimSpace(request.Backend)
 	variables := normalizeVariables(request.Variables)
 	secretFields := repositorySecretFields(backend)
+	keepCredentials := existing != nil && existing.Backend == backend
+	if existing != nil && !keepCredentials {
+		for key := range variables {
+			if !strings.HasPrefix(key, backend+"_") || !defaultVariableAllowed(key) {
+				delete(variables, key)
+			}
+		}
+	}
 	params := repositories.Params{
 		Name:         strings.TrimSpace(request.Name),
 		Backend:      backend,
@@ -1175,16 +1200,24 @@ func (s server) repositoryParams(request repositoryRequest) (repositories.Params
 		return params, "INVALID_REPOSITORY_URL", "Repository URL 不能为空。"
 	}
 	if request.Password == "" {
-		return params, "INVALID_REPOSITORY_PASSWORD", "restic 仓库密码不能为空。"
+		if !keepCredentials {
+			return params, "INVALID_REPOSITORY_PASSWORD", "restic 仓库密码不能为空。"
+		}
+		params.PasswordCiphertext = existing.PasswordCiphertext
+	} else {
+		password, err := s.secrets.Encrypt(request.Password)
+		if err != nil {
+			return params, "SECRET_ENCRYPT_FAILED", "仓库密码加密失败。"
+		}
+		params.PasswordCiphertext = password
 	}
-	password, err := s.secrets.Encrypt(request.Password)
-	if err != nil {
-		return params, "SECRET_ENCRYPT_FAILED", "仓库密码加密失败。"
-	}
-	params.PasswordCiphertext = password
 	for _, field := range secretFields {
 		value := variables[field]
 		if value == "" || value == "********" {
+			delete(variables, field)
+			if keepCredentials && existing.Variables[field] != "" && existing.Variables[field] != "********" {
+				variables[field] = existing.Variables[field]
+			}
 			continue
 		}
 		encrypted, err := s.secrets.Encrypt(value)

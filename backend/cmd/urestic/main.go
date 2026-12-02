@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +21,6 @@ import (
 )
 
 func main() {
-	applog.Install(1000)
 	cfg := config.Load()
 	if handleCommand(cfg) {
 		return
@@ -44,7 +44,11 @@ func main() {
 	repositoryStore := repositories.NewStore(database)
 	notificationStore := notifications.NewStore(database)
 	settingsStore := settings.NewStore(database)
-	router := httpapi.NewRouter(cfg, repositoryStore, notificationStore, settingsStore, secretManager, authManager)
+	audit := applog.NewStore(database)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go audit.Maintain(ctx)
+	router := httpapi.NewRouter(cfg, repositoryStore, notificationStore, settingsStore, secretManager, authManager, audit)
 
 	log.Printf("starting urestic on %s", cfg.Addr)
 	if err := router.Run(cfg.Addr); err != nil {

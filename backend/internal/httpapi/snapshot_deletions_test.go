@@ -3,11 +3,16 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/urestic/urestic/backend/internal/applog"
+	"github.com/urestic/urestic/backend/internal/config"
+	"github.com/urestic/urestic/backend/internal/db"
 )
 
 func TestBatchDeletionRunsOneForgetAndOnePruneAfterRequestCancellation(t *testing.T) {
@@ -28,13 +33,13 @@ func TestBatchDeletionRunsOneForgetAndOnePruneAfterRequestCancellation(t *testin
 		return nil
 	}
 	requestCtx, cancel := context.WithCancel(context.Background())
-	job, err := manager.start(requestCtx, "repo-id", "repo-url", nil, []string{strings.Repeat("a", 64), strings.Repeat("b", 64)}, nil)
+	job, err := manager.start(requestCtx, deletionTarget{id: "repo-id"}, "repo-url", nil, []string{strings.Repeat("a", 64), strings.Repeat("b", 64)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	<-started
 	cancel()
-	if _, err := manager.start(context.Background(), "alias", "repo-url", nil, []string{strings.Repeat("c", 64)}, nil); !errors.Is(err, errSnapshotDeletionBusy) {
+	if _, err := manager.start(context.Background(), deletionTarget{id: "alias"}, "repo-url", nil, []string{strings.Repeat("c", 64)}, nil); !errors.Is(err, errSnapshotDeletionBusy) {
 		t.Fatalf("expected repository-wide conflict, got %v", err)
 	}
 	close(release)
@@ -89,7 +94,7 @@ func TestDeletionRejectsEmptyInvalidDuplicateAndUnconfirmedClear(t *testing.T) {
 func TestPostDeletionVerificationFailureIsNotReportedAsSuccess(t *testing.T) {
 	manager := newSnapshotDeletions()
 	manager.run = func(context.Context, string, []string, []string) error { return nil }
-	job, err := manager.start(context.Background(), "id", "repo", nil, []string{strings.Repeat("a", 64)}, nil, func(context.Context) error { return errors.New("new backup appeared") })
+	job, err := manager.start(context.Background(), deletionTarget{id: "id"}, "repo", nil, []string{strings.Repeat("a", 64)}, nil, func(context.Context) error { return errors.New("new backup appeared") })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,20 +105,40 @@ func TestPostDeletionVerificationFailureIsNotReportedAsSuccess(t *testing.T) {
 }
 
 func TestPruneFailureDistinguishesAlreadyForgottenSnapshots(t *testing.T) {
+	database, err := db.Open(config.Config{DatabasePath: filepath.Join(t.TempDir(), "audit.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
 	manager := newSnapshotDeletions()
+	store := applog.NewStore(database)
+	manager.audit = store
 	manager.run = func(ctx context.Context, repo string, env, args []string) error {
 		if args[0] == "prune" {
 			return errors.New("secret must not be exposed")
 		}
 		return nil
 	}
-	job, err := manager.start(context.Background(), "id", "repo", nil, []string{strings.Repeat("a", 64)}, nil)
+	job, err := manager.start(context.Background(), deletionTarget{id: "id"}, "repo", nil, []string{strings.Repeat("a", 64)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	result := waitSnapshotDeletion(t, manager, job.ID)
 	if result.Status != "failed" || !result.Forgotten || strings.Contains(result.Message, "secret") {
 		t.Fatalf("unexpected failure result: %+v", result)
+	}
+	failed, err := store.List(context.Background(), applog.Filter{Category: "snapshot", Status: "failed", Limit: 10})
+	if err != nil || len(failed.Items) != 1 {
+		t.Fatalf("expected one persistently audited failure: %+v, %v", failed, err)
+	}
+	message := failed.Items[0].Message
+	for _, part := range []string{job.ID, `stage="prune"`, `forgotten="true"`} {
+		if !strings.Contains(message, part) {
+			t.Fatalf("missing %s in %q", part, message)
+		}
+	}
+	if strings.Contains(message, "secret") {
+		t.Fatal("audit contains a raw exception")
 	}
 }
 
@@ -123,7 +148,7 @@ func TestChangedClearSelectionDoesNotExecuteAnyCommands(t *testing.T) {
 		t.Error("command must not execute")
 		return nil
 	}
-	job, err := manager.start(context.Background(), "id", "repo", nil, []string{strings.Repeat("a", 64)}, func(context.Context) error { return errors.New("snapshot list changed") })
+	job, err := manager.start(context.Background(), deletionTarget{id: "id"}, "repo", nil, []string{strings.Repeat("a", 64)}, func(context.Context) error { return errors.New("snapshot list changed") })
 	if err != nil {
 		t.Fatal(err)
 	}

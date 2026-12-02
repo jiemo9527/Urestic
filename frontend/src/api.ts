@@ -69,7 +69,21 @@ export interface RcloneRemote {
 export interface AppLogEntry {
   id: number
   time: string
+  category: string
+  action: string
+  status: string
   message: string
+}
+
+export interface AppLogFilters {
+  query: string
+  category: string
+  status: string
+}
+
+interface AppLogPage {
+  items: AppLogEntry[]
+  nextBeforeId?: number
 }
 
 export interface BackendTemplate {
@@ -265,6 +279,8 @@ export interface RcloneConfigExport {
 }
 
 export interface ClientConfigExport {
+  savedScripts?: import('./savedScripts').SavedScript[]
+  scriptNotificationRefs?: Record<string, { name: string; type: string }>
   generatedFiles?: Array<GeneratedFile & { savedAt: string }>
   selectedGeneratedFileName?: string
   theme?: string
@@ -336,6 +352,10 @@ export async function listRepositories(): Promise<Repository[]> {
 
 export async function createRepository(input: RepositoryInput): Promise<Repository> {
   return request<Repository>('/api/v1/repositories', jsonInit('POST', input))
+}
+
+export async function updateRepository(id: string, input: RepositoryInput): Promise<Repository> {
+  return request<Repository>(`/api/v1/repositories/${encodeURIComponent(id)}`, jsonInit('PUT', input))
 }
 
 export async function removeRepository(id: string): Promise<void> {
@@ -418,15 +438,13 @@ export async function saveDefaultVariables(variables: Record<string, string>): P
   return response.variables
 }
 
-export async function listAppLogs(query = '', limit = 500): Promise<AppLogEntry[]> {
-  const params = new URLSearchParams({ limit: String(limit) })
-  if (query.trim()) params.set('query', query.trim())
-  const response = await request<{ items: AppLogEntry[] }>(`/api/v1/settings/logs?${params.toString()}`)
-  return response.items
-}
-
-export async function clearAppLogs(): Promise<void> {
-  await request<{ cleared: boolean }>('/api/v1/settings/logs', { method: 'DELETE' })
+export async function listAppLogs(filters: AppLogFilters, beforeId: number, signal: AbortSignal): Promise<AppLogPage> {
+  const params = new URLSearchParams({ limit: '50' })
+  if (filters.query.trim()) params.set('query', filters.query.trim())
+  if (filters.category) params.set('category', filters.category)
+  if (filters.status) params.set('status', filters.status)
+  if (beforeId) params.set('beforeId', String(beforeId))
+  return request<AppLogPage>(`/api/v1/settings/logs?${params.toString()}`, { signal })
 }
 
 export async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
