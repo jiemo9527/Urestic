@@ -72,6 +72,7 @@ export interface AppLogEntry {
   category: string
   action: string
   status: string
+  ip?: string
   message: string
 }
 

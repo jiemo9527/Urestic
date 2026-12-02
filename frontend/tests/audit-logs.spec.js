@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test'
 
 const timestamp = '2026-12-02T11:00:00Z'
-const failure = { id: 103, time: timestamp, category: 'snapshot', action: 'delete_snapshots', status: 'failed', message: 'job_id="job-fixture" stage="prune" forgotten="true"' }
+const failure = { id: 103, time: timestamp, category: 'snapshot', action: 'delete_snapshots', status: 'failed', ip: '198.51.100.7', message: 'job_id="job-fixture" stage="prune" forgotten="true"' }
 const success = { id: 102, time: timestamp, category: 'repository', action: 'create_repository', status: 'success', message: 'name="测试仓库"' }
 const previous = { ...success, id: 101, action: 'update_repository' }
 
@@ -29,6 +29,10 @@ test('audit history filters server-side and pages without offering deletion', as
   await page.getByRole('button', { name: '日志', exact: true }).click()
   await expect(page.getByRole('heading', { name: '操作与异常日志' })).toBeVisible()
   await expect(page.getByText('create_repository', { exact: true })).toBeVisible()
+  await expect(page.getByText('来源 IP', { exact: true })).toBeVisible()
+  await expect(page.getByText('198.51.100.7', { exact: true })).toBeVisible()
+  // Entries recorded before the IP column existed carry no address.
+  await expect(page.getByText('—', { exact: true })).toHaveCount(1)
   await expect(page.getByRole('button', { name: '清除日志' })).toHaveCount(0)
   await page.getByRole('button', { name: '下一页' }).click()
   await expect(page.getByText('update_repository', { exact: true })).toBeVisible()

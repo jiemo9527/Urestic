@@ -2,6 +2,7 @@ package applog
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
@@ -57,5 +58,46 @@ func TestLoginFailuresCannotEvictOtherAuditEvents(t *testing.T) {
 	var failed int
 	if err := database.QueryRow(`SELECT count(*) FROM audit_events WHERE action = 'login' AND status = 'failed'`).Scan(&failed); err != nil || failed != 1000 {
 		t.Fatalf("expected 1000 login failures, got %d: %v", failed, err)
+	}
+}
+
+func TestOldAuditTableGainsIPColumnAndIPIsSearchable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.db")
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`CREATE TABLE audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, category TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`INSERT INTO audit_events (created_at, category, action, status, message) VALUES (?, 'repository', 'create_repository', 'success', 'legacy')`, time.Now().UTC().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	legacy.Close()
+	for range 2 { // migration must be idempotent across restarts
+		database, err := db.Open(config.Config{DatabasePath: path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		database.Close()
+	}
+	database, err := db.Open(config.Config{DatabasePath: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	store := NewStore(database)
+	store.RecordFrom("203.0.113.9", "script", "generate_script", "success", "id", "fixture")
+	store.Record("snapshot", "delete_snapshots", "started")
+	page, err := store.List(context.Background(), Filter{Limit: 10})
+	if err != nil || len(page.Items) != 3 {
+		t.Fatalf("unexpected page %+v: %v", page, err)
+	}
+	if page.Items[0].IP != "" || page.Items[1].IP != "203.0.113.9" || page.Items[2].IP != "" || page.Items[2].Message != "legacy" {
+		t.Fatalf("unexpected ip values: %+v", page.Items)
+	}
+	found, err := store.List(context.Background(), Filter{Query: "203.0.113.9", Limit: 10})
+	if err != nil || len(found.Items) != 1 || found.Items[0].Action != "generate_script" {
+		t.Fatalf("ip keyword search failed: %+v, %v", found, err)
 	}
 }

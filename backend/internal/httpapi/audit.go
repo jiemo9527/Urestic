@@ -91,10 +91,13 @@ func (s server) auditFailures(c *gin.Context) {
 	if id := c.GetString(auditTargetID); id != "" {
 		fields = append(fields, "id", id, "name", c.GetString(auditTarget))
 	}
-	if route.category == "security" {
-		fields = append(fields, "remote", clientIP(c))
-	}
-	s.audit.Record(route.category, route.action, "failed", fields...)
+	s.recordRequest(c, route.category, route.action, "failed", fields...)
+}
+
+// recordRequest audits an event triggered by a web request, storing the
+// resolved visitor address in its own column.
+func (s server) recordRequest(c *gin.Context, category, action, status string, fields ...string) {
+	s.audit.RecordFrom(clientIP(c), category, action, status, fields...)
 }
 
 func setAuditTarget(c *gin.Context, id, name string) {

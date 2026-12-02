@@ -43,6 +43,9 @@ func TestAuditHistorySurvivesReopenAndDoesNotPersistSecrets(t *testing.T) {
 	request := func(method, path, body string, cookie *http.Cookie, wantStatus int) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		// Arrive through the local reverse proxy carrying Cloudflare's visitor header.
+		req.RemoteAddr = "127.0.0.1:40000"
+		req.Header.Set("CF-Connecting-IP", "198.51.100.7")
 		if cookie != nil {
 			req.AddCookie(cookie)
 		}
@@ -70,7 +73,7 @@ func TestAuditHistorySurvivesReopenAndDoesNotPersistSecrets(t *testing.T) {
 	page := request("GET", endpoint+"?limit=1", "", cookies[0], 200)
 	var result struct {
 		Data struct {
-			Items        []struct{ Action, Status, Message string }
+			Items        []struct{ Action, Status, IP, Message string }
 			NextBeforeID int64
 		}
 	}
@@ -80,8 +83,11 @@ func TestAuditHistorySurvivesReopenAndDoesNotPersistSecrets(t *testing.T) {
 	if len(result.Data.Items) != 1 || result.Data.Items[0].Action != "create_repository" || !strings.Contains(result.Data.Items[0].Message, "测试仓库") || result.Data.NextBeforeID <= 0 {
 		t.Fatal("repository operation or pagination cursor missing after reopen")
 	}
+	if result.Data.Items[0].IP != "198.51.100.7" {
+		t.Fatalf("successful operation recorded ip %q, want the visitor address", result.Data.Items[0].IP)
+	}
 	failed := request("GET", endpoint+"?category=security&status=failed", "", cookies[0], 200).Body.String()
-	if !strings.Contains(failed, "INVALID_CREDENTIALS") || strings.Contains(failed, `"status":"success"`) {
+	if !strings.Contains(failed, "INVALID_CREDENTIALS") || !strings.Contains(failed, `"ip":"198.51.100.7"`) || strings.Contains(failed, `"status":"success"`) {
 		t.Fatal("failed login missing or status filter ignored")
 	}
 	request("DELETE", endpoint, "", cookies[0], 405)

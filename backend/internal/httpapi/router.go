@@ -269,14 +269,14 @@ func (s server) login(c *gin.Context) {
 		fail(c, http.StatusUnauthorized, "INVALID_CREDENTIALS", "管理员账号或密码错误。")
 		return
 	}
-	s.audit.Record("security", "login_success", "success", "username", result.User.Username, "remote", clientIP(c))
+	s.recordRequest(c, "security", "login_success", "success", "username", result.User.Username)
 	setSessionCookie(c, result.Token, int(s.auth.TTL().Seconds()))
 	ok(c, result)
 }
 
 func (s server) logout(c *gin.Context) {
 	if user, valid := s.auth.VerifyToken(extractToken(c)); s.auth.Enabled() && valid {
-		s.audit.Record("security", "logout", "success", "username", user.Username, "remote", clientIP(c))
+		s.recordRequest(c, "security", "logout", "success", "username", user.Username)
 	}
 	setSessionCookie(c, "", -1)
 	ok(c, gin.H{"loggedOut": true})
@@ -326,7 +326,7 @@ func (s server) updateRclone(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "RCLONE_UPDATE_FAILED", limitText(message, 2000))
 		return
 	}
-	s.audit.Record("settings", "rclone_update", "success")
+	s.recordRequest(c, "settings", "rclone_update", "success")
 	ok(c, gin.H{"updated": true, "output": limitText(strings.TrimSpace(stdout.String()+"\n"+stderr.String()), 4000), "status": s.rcloneStatusData(c.Request.Context())})
 }
 
@@ -357,7 +357,7 @@ func (s server) importRcloneConfig(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "RCLONE_IMPORT_WRITE_FAILED", "rclone.conf 写入失败。")
 		return
 	}
-	s.audit.Record("settings", "rclone_import_config", "success", "created_empty", strconv.FormatBool(len(content) == 0))
+	s.recordRequest(c, "settings", "rclone_import_config", "success", "created_empty", strconv.FormatBool(len(content) == 0))
 	ok(c, gin.H{"imported": true, "createdEmpty": len(content) == 0, "status": s.rcloneStatusData(c.Request.Context())})
 }
 
@@ -532,7 +532,7 @@ func (s server) createRepository(c *gin.Context) {
 		s.handleRepositoryError(c, err)
 		return
 	}
-	s.audit.Record("repository", "create_repository", "success", "id", item.ID, "name", item.Name, "backend", item.Backend)
+	s.recordRequest(c, "repository", "create_repository", "success", "id", item.ID, "name", item.Name, "backend", item.Backend)
 	okStatus(c, http.StatusCreated, item)
 }
 
@@ -559,7 +559,7 @@ func (s server) updateRepository(c *gin.Context) {
 		s.handleRepositoryError(c, err)
 		return
 	}
-	s.audit.Record("repository", "update_repository", "success", "id", item.ID, "name", item.Name, "backend", item.Backend)
+	s.recordRequest(c, "repository", "update_repository", "success", "id", item.ID, "name", item.Name, "backend", item.Backend)
 	ok(c, item)
 }
 
@@ -575,7 +575,7 @@ func (s server) deleteRepository(c *gin.Context) {
 		s.handleRepositoryError(c, err)
 		return
 	}
-	s.audit.Record("repository", "delete_repository", "success", "id", item.ID, "name", item.Name)
+	s.recordRequest(c, "repository", "delete_repository", "success", "id", item.ID, "name", item.Name)
 	ok(c, gin.H{"deleted": true})
 }
 
@@ -621,7 +621,7 @@ func (s server) generateScript(c *gin.Context) {
 	}
 	result := scriptgen.Generate(repository, request.Request)
 	if c.FullPath() == "/api/v1/scripts/generate" {
-		s.audit.Record("script", "generate_script", "success", "repository", repository.Name, "repository_id", repository.ID, "source_count", strconv.Itoa(len(request.SourceDirs)), "tag_count", strconv.Itoa(len(request.Tags)), "notify", strconv.FormatBool(request.Notify.Enabled))
+		s.recordRequest(c, "script", "generate_script", "success", "repository", repository.Name, "repository_id", repository.ID, "source_count", strconv.Itoa(len(request.SourceDirs)), "tag_count", strconv.Itoa(len(request.Tags)), "notify", strconv.FormatBool(request.Notify.Enabled))
 		ok(c, result)
 		return
 	}
@@ -634,7 +634,7 @@ func (s server) generateScript(c *gin.Context) {
 	if c.Param("id") != "" {
 		action = "regenerate_script"
 	}
-	s.audit.Record("script", action, "success", "id", saved.ID, "repository", repository.Name, "repository_id", repository.ID, "source_count", strconv.Itoa(len(request.SourceDirs)), "tag_count", strconv.Itoa(len(request.Tags)), "notify", strconv.FormatBool(request.Notify.Enabled))
+	s.recordRequest(c, "script", action, "success", "id", saved.ID, "repository", repository.Name, "repository_id", repository.ID, "source_count", strconv.Itoa(len(request.SourceDirs)), "tag_count", strconv.Itoa(len(request.Tags)), "notify", strconv.FormatBool(request.Notify.Enabled))
 	ok(c, saved)
 }
 
@@ -655,7 +655,7 @@ func (s server) listSnapshots(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "SNAPSHOT_QUERY_FAILED", err.Error())
 		return
 	}
-	s.audit.Record("repository", "query_snapshots", "success", "repository", repository.Name, "count", strconv.Itoa(len(items)))
+	s.recordRequest(c, "repository", "query_snapshots", "success", "repository", repository.Name, "count", strconv.Itoa(len(items)))
 	ok(c, gin.H{"items": items})
 }
 
@@ -685,12 +685,12 @@ func (s server) insights(c *gin.Context) {
 	for _, item := range repositories {
 		repository, err := s.repos.GetPrivate(c.Request.Context(), item.ID)
 		if err != nil {
-			s.audit.Record("repository", "query_insights", "failed", "repository_id", item.ID, "repository", item.Name, "code", "REPOSITORY_READ_FAILED")
+			s.recordRequest(c, "repository", "query_insights", "failed", "repository_id", item.ID, "repository", item.Name, "code", "REPOSITORY_READ_FAILED")
 			continue
 		}
 		snapshots, err := s.querySnapshots(c.Request.Context(), repository)
 		if err != nil {
-			s.audit.Record("repository", "query_insights", "failed", "repository_id", item.ID, "repository", item.Name, "code", "SNAPSHOT_QUERY_FAILED")
+			s.recordRequest(c, "repository", "query_insights", "failed", "repository_id", item.ID, "repository", item.Name, "code", "SNAPSHOT_QUERY_FAILED")
 			failures = append(failures, gin.H{"repository": repository.Name, "error": err.Error()})
 			continue
 		}
@@ -757,7 +757,7 @@ func (s server) createNotification(c *gin.Context) {
 		s.handleNotificationError(c, err)
 		return
 	}
-	s.audit.Record("notification", "create_notification", "success", "id", item.ID, "name", item.Name, "type", item.Type)
+	s.recordRequest(c, "notification", "create_notification", "success", "id", item.ID, "name", item.Name, "type", item.Type)
 	okStatus(c, http.StatusCreated, item)
 }
 
@@ -788,7 +788,7 @@ func (s server) updateNotification(c *gin.Context) {
 		s.handleNotificationError(c, err)
 		return
 	}
-	s.audit.Record("notification", "update_notification", "success", "id", item.ID, "name", item.Name, "type", item.Type)
+	s.recordRequest(c, "notification", "update_notification", "success", "id", item.ID, "name", item.Name, "type", item.Type)
 	ok(c, item)
 }
 
@@ -808,7 +808,7 @@ func (s server) testNotification(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "NOTIFICATION_TEST_FAILED", err.Error())
 		return
 	}
-	s.audit.Record("notification", "test_notification", "success", "id", item.ID, "name", item.Name, "type", item.Type)
+	s.recordRequest(c, "notification", "test_notification", "success", "id", item.ID, "name", item.Name, "type", item.Type)
 	ok(c, gin.H{"tested": true})
 }
 
@@ -824,7 +824,7 @@ func (s server) deleteNotification(c *gin.Context) {
 		s.handleNotificationError(c, err)
 		return
 	}
-	s.audit.Record("notification", "delete_notification", "success", "id", item.ID, "name", item.Name)
+	s.recordRequest(c, "notification", "delete_notification", "success", "id", item.ID, "name", item.Name)
 	ok(c, gin.H{"deleted": true})
 }
 
@@ -867,7 +867,7 @@ func (s server) setDefaultVariables(c *gin.Context) {
 			return
 		}
 	}
-	s.audit.Record("settings", "update_default_variables", "success", "count", strconv.Itoa(len(values)))
+	s.recordRequest(c, "settings", "update_default_variables", "success", "count", strconv.Itoa(len(values)))
 	s.getDefaultVariables(c)
 }
 
@@ -971,7 +971,7 @@ func (s server) exportConfig(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "CONFIG_EXPORT_FAILED", "恢复包加密失败。")
 		return
 	}
-	s.audit.Record("settings", "export_config", "success", "repositories", strconv.Itoa(len(repositoriesExport)), "notifications", strconv.Itoa(len(notificationsExport)), "rclone_included", strconv.FormatBool(rcloneConfig.Included), "encrypted", "true")
+	s.recordRequest(c, "settings", "export_config", "success", "repositories", strconv.Itoa(len(repositoriesExport)), "notifications", strconv.Itoa(len(notificationsExport)), "rclone_included", strconv.FormatBool(rcloneConfig.Included), "encrypted", "true")
 
 	ok(c, pack)
 }
@@ -1141,7 +1141,7 @@ func (s server) importConfig(c *gin.Context) {
 			return
 		}
 	}
-	s.audit.Record(
+	s.recordRequest(c,
 		"settings", "import_config", "success",
 		"format_version", strconv.Itoa(request.FormatVersion),
 		"repositories_created", strconv.Itoa(repositoriesCreated),
@@ -1234,7 +1234,7 @@ func (s server) changePassword(c *gin.Context) {
 		return
 	}
 	setSessionCookie(c, "", -1)
-	s.audit.Record("security", "change_password", "success", "username", s.auth.Username())
+	s.recordRequest(c, "security", "change_password", "success", "username", s.auth.Username())
 	ok(c, gin.H{"changed": true})
 }
 

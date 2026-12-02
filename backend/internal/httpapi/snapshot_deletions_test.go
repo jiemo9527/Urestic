@@ -119,7 +119,7 @@ func TestPruneFailureDistinguishesAlreadyForgottenSnapshots(t *testing.T) {
 		}
 		return nil
 	}
-	job, err := manager.start(context.Background(), deletionTarget{id: "id"}, "repo", nil, []string{strings.Repeat("a", 64)}, nil)
+	job, err := manager.start(context.Background(), deletionTarget{id: "id", ip: "203.0.113.5"}, "repo", nil, []string{strings.Repeat("a", 64)}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,6 +130,9 @@ func TestPruneFailureDistinguishesAlreadyForgottenSnapshots(t *testing.T) {
 	failed, err := store.List(context.Background(), applog.Filter{Category: "snapshot", Status: "failed", Limit: 10})
 	if err != nil || len(failed.Items) != 1 {
 		t.Fatalf("expected one persistently audited failure: %+v, %v", failed, err)
+	}
+	if failed.Items[0].IP != "203.0.113.5" {
+		t.Fatalf("background job lost requester ip: %q", failed.Items[0].IP)
 	}
 	message := failed.Items[0].Message
 	for _, part := range []string{job.ID, `stage="prune"`, `forgotten="true"`} {

@@ -1690,8 +1690,10 @@ onUnmounted(() => {
           </div>
           <p v-if="logError" class="warning" role="alert">{{ logError }}</p>
           <section class="log-viewer" :aria-busy="logLoading" aria-labelledby="audit-heading">
+            <div v-if="logEntries.length" class="log-line log-head" aria-hidden="true"><span>{{ t('app.logTime') }}</span><span>{{ t('app.logSourceIp') }}</span><span>{{ t('app.logEvent') }}</span></div>
             <div v-for="entry in logEntries" :key="entry.id" class="log-line">
               <time :datetime="entry.time">{{ formatDate(entry.time) }}</time>
+              <span class="log-ip" :aria-label="t('app.logSourceIp')">{{ entry.ip || '—' }}</span>
               <div class="log-details">
                 <strong :class="['log-status', { 'log-failed': entry.status === 'failed' }]">{{ t(`app.logStatuses.${entry.status}`) }}</strong>
                 <span>{{ t(`app.logCategories.${entry.category}`) }}</span>

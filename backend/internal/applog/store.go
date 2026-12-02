@@ -22,6 +22,7 @@ type Entry struct {
 	Category string    `json:"category"`
 	Action   string    `json:"action"`
 	Status   string    `json:"status"`
+	IP       string    `json:"ip"`
 	Message  string    `json:"message"`
 }
 
@@ -44,16 +45,23 @@ func NewStore(db *sql.DB) *Store {
 	return &Store{db: db}
 }
 
-// Record takes caller-selected metadata only: never pass bodies, URLs, headers,
-// credentials, or raw errors. An audit write failure must not turn a completed
-// mutation into a failed API response that could invite a destructive retry.
+// Record stores an event that did not originate from a web request.
 func (s *Store) Record(category, action, status string, fields ...string) {
+	s.RecordFrom("", category, action, status, fields...)
+}
+
+// RecordFrom takes caller-selected metadata only: never pass bodies, URLs, headers,
+// credentials, or raw errors. ip is the request's resolved client address.
+// An audit write failure must not turn a completed mutation into a failed API
+// response that could invite a destructive retry.
+func (s *Store) RecordFrom(ip, category, action, status string, fields ...string) {
+	ip = safeField(ip)
 	var parts []string
 	for i := 0; i+1 < len(fields); i += 2 {
 		parts = append(parts, fields[i]+"="+strconv.Quote(safeField(fields[i+1])))
 	}
 	message := strings.Join(parts, " ")
-	log.Printf("audit category=%s action=%s status=%s %s", category, action, status, message)
+	log.Printf("audit category=%s action=%s status=%s ip=%q %s", category, action, status, ip, message)
 	if s == nil {
 		return
 	}
@@ -66,7 +74,7 @@ func (s *Store) Record(category, action, status string, fields ...string) {
 	}
 	defer tx.Rollback()
 	now := time.Now().UTC()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events (created_at, category, action, status, message) VALUES (?, ?, ?, ?, ?)`, now.UnixMilli(), category, action, status, message); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events (created_at, category, action, status, ip, message) VALUES (?, ?, ?, ?, ?, ?)`, now.UnixMilli(), category, action, status, ip, message); err != nil {
 		log.Print("audit persistence failed: insert")
 		return
 	}
@@ -113,7 +121,7 @@ func trim(ctx context.Context, db auditExecutor, now time.Time) error {
 
 func (s *Store) List(ctx context.Context, filter Filter) (Page, error) {
 	page := Page{Items: []Entry{}}
-	query := `SELECT id, created_at, category, action, status, message FROM audit_events WHERE created_at >= ?`
+	query := `SELECT id, created_at, category, action, status, ip, message FROM audit_events WHERE created_at >= ?`
 	args := []any{time.Now().UTC().Add(-retention).UnixMilli()}
 	if filter.Category != "" {
 		query += ` AND category = ?`
@@ -128,7 +136,7 @@ func (s *Store) List(ctx context.Context, filter Filter) (Page, error) {
 		args = append(args, filter.BeforeID)
 	}
 	if keyword := strings.TrimSpace(filter.Query); keyword != "" {
-		query += ` AND instr(lower(category || ' ' || action || ' ' || status || ' ' || message), lower(?)) > 0`
+		query += ` AND instr(lower(category || ' ' || action || ' ' || status || ' ' || ip || ' ' || message), lower(?)) > 0`
 		args = append(args, keyword)
 	}
 	rows, err := s.db.QueryContext(ctx, query+` ORDER BY id DESC LIMIT ?`, append(args, filter.Limit+1)...)
@@ -139,7 +147,7 @@ func (s *Store) List(ctx context.Context, filter Filter) (Page, error) {
 	for rows.Next() {
 		var item Entry
 		var createdAt int64
-		if err := rows.Scan(&item.ID, &createdAt, &item.Category, &item.Action, &item.Status, &item.Message); err != nil {
+		if err := rows.Scan(&item.ID, &createdAt, &item.Category, &item.Action, &item.Status, &item.IP, &item.Message); err != nil {
 			return page, err
 		}
 		if len(page.Items) == filter.Limit {

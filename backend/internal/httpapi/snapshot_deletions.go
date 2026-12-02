@@ -40,6 +40,7 @@ type snapshotDeletions struct {
 type deletionTarget struct {
 	id, name string
 	clearAll bool
+	ip       string // requester address, recorded on every stage of the job
 }
 
 func newSnapshotDeletions() *snapshotDeletions {
@@ -95,7 +96,7 @@ func (m *snapshotDeletions) start(parent context.Context, target deletionTarget,
 			action = "clear_snapshots"
 		}
 		record := func(status, stage string, forgotten bool, message string) {
-			m.audit.Record("snapshot", action, status, "job_id", id, "repository_id", target.id, "repository", target.name,
+			m.audit.RecordFrom(target.ip, "snapshot", action, status, "job_id", id, "repository_id", target.id, "repository", target.name,
 				"count", strconv.Itoa(job.Count), "stage", stage, "forgotten", strconv.FormatBool(forgotten), "summary", message)
 		}
 		record("started", "verify_selection", false, "")
@@ -245,7 +246,7 @@ func (s server) deleteSnapshots(c *gin.Context) {
 		}
 		return nil
 	}
-	job, err := s.deletions.start(c.Request.Context(), deletionTarget{id: repository.ID, name: repository.Name, clearAll: request.ClearAll}, repo, env, request.SnapshotIDs, prepare, verify)
+	job, err := s.deletions.start(c.Request.Context(), deletionTarget{id: repository.ID, name: repository.Name, clearAll: request.ClearAll, ip: clientIP(c)}, repo, env, request.SnapshotIDs, prepare, verify)
 	if errors.Is(err, errSnapshotDeletionBusy) {
 		fail(c, http.StatusConflict, "SNAPSHOT_DELETE_BUSY", "该仓库已有删除或清理任务，请等待完成。")
 		return

@@ -237,7 +237,7 @@ func (s server) deleteScript(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "SCRIPT_DELETE_FAILED", "脚本删除失败。")
 		return
 	}
-	s.audit.Record("script", "delete_script", "success", "id", id)
+	s.recordRequest(c, "script", "delete_script", "success", "id", id)
 	ok(c, gin.H{"deleted": true})
 }
 
@@ -274,7 +274,7 @@ func (s server) clearScripts(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "SCRIPT_DELETE_FAILED", "脚本清除失败。")
 		return
 	}
-	s.audit.Record("script", "clear_scripts", "success")
+	s.recordRequest(c, "script", "clear_scripts", "success")
 	ok(c, gin.H{"cleared": true})
 }
 
@@ -338,7 +338,7 @@ func (s server) migrateScripts(c *gin.Context) {
 		}
 	}
 	if imported+legacyImported > 0 {
-		s.audit.Record("script", "migrate_browser_scripts", "success", "scripts", strconv.Itoa(imported), "legacy_files", strconv.Itoa(legacyImported))
+		s.recordRequest(c, "script", "migrate_browser_scripts", "success", "scripts", strconv.Itoa(imported), "legacy_files", strconv.Itoa(legacyImported))
 	}
 	ok(c, gin.H{"imported": imported, "legacyImported": legacyImported})
 }

@@ -90,5 +90,29 @@ func migrate(database *sql.DB) error {
 		}
 	}
 
-	return nil
+	// CREATE TABLE IF NOT EXISTS never adds columns to an existing table.
+	return addColumnIfMissing(database, "audit_events", "ip", `ALTER TABLE audit_events ADD COLUMN ip TEXT NOT NULL DEFAULT ''`)
+}
+
+func addColumnIfMissing(database *sql.DB, table, column, statement string) error {
+	rows, err := database.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if name == column {
+			return rows.Err()
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	_, err = database.Exec(statement)
+	return err
 }

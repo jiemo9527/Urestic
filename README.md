@@ -227,7 +227,7 @@ Docker Compose 默认把宿主机 rclone 配置只读挂载到：
 
 网页日志不采集请求内容、令牌、密码和 restic 原始输出，也不收集备份服务器上的脚本日志。服务启动等运行诊断仍通过容器日志查看。
 
-来源 IP：请求来自本机或 Docker 内网地址（即本机反向代理）时，记录 Cloudflare 传入的 `CF-Connecting-IP`；其他来源一律记录 TCP 直连地址，并忽略 `X-Forwarded-For`。因此 8085 端口只应绑定 `127.0.0.1`，由本机 Nginx 转发，且 Nginx 应只接受 Cloudflare 回源。
+来源 IP 在日志面板中单独成列，关键词搜索也能按 IP 查找；所有网页请求触发的事件都会记录，快照删除任务的各阶段记录提交者的 IP。升级前的旧记录没有 IP，显示为“—”。请求来自本机或 Docker 内网地址（即本机反向代理）时，记录 Cloudflare 传入的 `CF-Connecting-IP`；其他来源一律记录 TCP 直连地址，并忽略 `X-Forwarded-For`。因此 8085 端口只应绑定 `127.0.0.1`，由本机 Nginx 转发，且 Nginx 应只接受 Cloudflare 回源。
 
 ## 常用命令
 
