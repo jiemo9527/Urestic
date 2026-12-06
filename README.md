@@ -96,7 +96,7 @@ printf '%s' 'new-strong-password' | docker compose exec -T urestic urestic reset
 3. 填写 repository URL、restic password 和云存储参数。
 4. 点击“检测”或“检测全部”确认仓库和凭据可用。
 5. 进入“通知插入”，按需添加 Telegram、Email 或 Webhook。
-6. 进入“脚本管理”，选择仓库、脚本类型、备份源、tag、保留策略和通知渠道。
+6. 进入“脚本管理”，选择仓库、脚本类型、备份源、tag、保留策略和通知渠道。备份源目录必填，每项须为绝对路径（如 `/var/www`、`D:\data`、`\\nas\share`），不接受相对路径、`~`、`..` 路径段或换行等控制字符；前后端都会校验。
 7. 生成备份脚本，下载脚本和配置文件。
 8. 把生成文件放到实际需要备份的服务器上运行。
 9. 回到“仓库管理”，打开仓库快照列表查看备份结果。

@@ -72,6 +72,28 @@ test('saved repository edits in place with blank protected inputs and a working 
   expect(JSON.stringify(updates[0])).not.toContain('********')
 })
 
+test('script generation rejects empty or abnormal source directories before calling the server', async ({ page }) => {
+  const { generations } = await fixture(page)
+  await page.goto('/scripts')
+  const form = page.locator('.config-panel')
+  const submit = form.locator('button[type=submit]')
+  const error = page.locator('.message-stack .error')
+  await form.locator('textarea').first().fill(' , ')
+  await submit.click()
+  await expect(error).toHaveText('备份源目录不能为空。')
+  await form.locator('textarea').first().fill('/ok, relative/dir')
+  await submit.click()
+  await expect(error).toContainText('必须是绝对路径')
+  await form.locator('textarea').first().fill('/var/../etc')
+  await submit.click()
+  await expect(error).toContainText('.. 路径段')
+  expect(generations).toHaveLength(0)
+  await form.locator('textarea').first().fill('/var/www, D:\\data')
+  await submit.click()
+  await expect(page.locator('.saved-script-card')).toHaveCount(1)
+  expect(generations.at(-1).sourceDirs).toEqual(['/var/www', 'D:\\data'])
+})
+
 test('saved script opens visual settings after reload and updates only its own files', async ({ page }) => {
   const { generations } = await fixture(page)
   await page.goto('/scripts')

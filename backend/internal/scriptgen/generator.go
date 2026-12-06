@@ -134,6 +134,74 @@ func Generate(repository repositories.Repository, request Request) Result {
 	}
 }
 
+const maxSourceDirLength = 4096
+
+// NormalizeSourceDirs validates backup source directories for backup-mode
+// requests: at least one entry, each an absolute POSIX/Windows/UNC path
+// without control characters or ".." segments ("~/x" and relative paths are
+// rejected as non-absolute). Restore requests carry no
+// sources. Entries are trimmed and de-duplicated in order.
+func NormalizeSourceDirs(request Request) ([]string, error) {
+	if restoreMode(request) {
+		return []string{}, nil
+	}
+	result := []string{}
+	seen := map[string]bool{}
+	for _, value := range request.SourceDirs {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		if err := validateSourceDir(value); err != nil {
+			return nil, err
+		}
+		if !seen[value] {
+			seen[value] = true
+			result = append(result, value)
+		}
+	}
+	if len(result) == 0 {
+		return nil, fmt.Errorf("备份源目录不能为空。")
+	}
+	return result, nil
+}
+
+func validateSourceDir(value string) error {
+	if len(value) > maxSourceDirLength {
+		return fmt.Errorf("备份源目录过长：%.60s…", value)
+	}
+	for _, item := range value {
+		if item < 0x20 || item == 0x7f {
+			return fmt.Errorf("备份源目录包含换行或控制字符：%q", value)
+		}
+	}
+	if !absoluteSourcePath(value) {
+		return fmt.Errorf("备份源目录必须是绝对路径（如 /var/www 或 D:\\data）：%s", value)
+	}
+	for _, part := range strings.FieldsFunc(value, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if part == ".." {
+			return fmt.Errorf("备份源目录不能包含 .. 路径段：%s", value)
+		}
+	}
+	return nil
+}
+
+func absoluteSourcePath(value string) bool {
+	if strings.HasPrefix(value, "/") {
+		return !strings.HasPrefix(value, "//")
+	}
+	if len(value) >= 3 && value[1] == ':' && (value[2] == '\\' || value[2] == '/') {
+		drive := value[0] | 0x20
+		return drive >= 'a' && drive <= 'z'
+	}
+	// UNC share: \\server\share
+	if strings.HasPrefix(value, `\\`) {
+		parts := strings.Split(strings.TrimPrefix(value, `\\`), `\`)
+		return len(parts) >= 2 && parts[0] != "" && parts[1] != "" && parts[0] != "?" && parts[0] != "."
+	}
+	return false
+}
+
 func restoreMode(request Request) bool {
 	return strings.EqualFold(strings.TrimSpace(request.Mode), "restore")
 }

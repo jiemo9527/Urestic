@@ -324,6 +324,18 @@ function parseList(value: string): string[] {
   return Array.from(new Set(value.split(',').map((item) => item.trim()).filter(Boolean)))
 }
 
+// Mirrors backend scriptgen.NormalizeSourceDirs; the server stays authoritative.
+function sourceDirsError(dirs: string[]): string {
+  if (!dirs.length) return t('app.sourceDirsRequired')
+  for (const dir of dirs) {
+    if (dir.length > 4096 || /[\u0000-\u001f\u007f]/.test(dir)) return t('app.sourceDirsInvalid', { path: dir.slice(0, 60) })
+    const absolute = (dir.startsWith('/') && !dir.startsWith('//')) || /^[A-Za-z]:[\\/]/.test(dir) || /^\\\\(?![?.]\\)[^\\]+\\[^\\]+/.test(dir)
+    if (!absolute) return t('app.sourceDirsNotAbsolute', { path: dir })
+    if (dir.split(/[\\/]/).includes('..')) return t('app.sourceDirsDotDot', { path: dir })
+  }
+  return ''
+}
+
 function backendClass(backend: string) {
   return `backend-${backend}`
 }
@@ -878,6 +890,15 @@ function editLegacyScript(file: SavedGeneratedFile) {
 
 async function submitGenerate() {
   if (pending.value === 'generate') return
+  const sourceDirs = builderForm.restoreMode ? [] : parseList(builderForm.sourceDirsText)
+  if (!builderForm.restoreMode) {
+    const invalid = sourceDirsError(sourceDirs)
+    if (invalid) {
+      feedback.value = ''
+      errorMessage.value = invalid
+      return
+    }
+  }
   const id = editingScriptId.value
   const update = !!id
   if (update && !window.confirm(t('app.confirmRegenerateScript'))) return
@@ -892,7 +913,7 @@ async function submitGenerate() {
       scriptType: builderForm.restoreMode && builderForm.scriptType === 'cron' ? 'python' : builderForm.scriptType,
       secretMode: builderForm.secretMode,
       mode: builderForm.restoreMode ? 'restore' : 'backup',
-      sourceDirs: builderForm.restoreMode ? [] : parseList(builderForm.sourceDirsText),
+      sourceDirs,
       tags: parseList(builderForm.tagsText),
       cron: !builderForm.restoreMode && builderForm.scriptType === 'cron' ? builderForm.cron : '',
       options: {

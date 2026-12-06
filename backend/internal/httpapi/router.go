@@ -591,6 +591,12 @@ func (s server) generateScript(c *gin.Context) {
 		return
 	}
 	setAuditTarget(c, repository.ID, repository.Name)
+	sourceDirs, err := scriptgen.NormalizeSourceDirs(request.Request)
+	if err != nil {
+		fail(c, http.StatusBadRequest, "INVALID_SOURCE_DIRS", err.Error())
+		return
+	}
+	request.SourceDirs = sourceDirs
 	inline := strings.EqualFold(strings.TrimSpace(request.SecretMode), "inline")
 	variables := map[string]string{}
 	if inline {

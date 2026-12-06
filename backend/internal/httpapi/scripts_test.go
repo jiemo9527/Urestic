@@ -134,6 +134,13 @@ func TestServerScriptsEncryptFilesAndStoreRecipeWithoutSecrets(t *testing.T) {
 		t.Fatal("regeneration did not replace the same record")
 	}
 	f.call(t, http.MethodPut, "/api/v1/scripts/"+strings.Repeat("0", 32), request, 404)
+	request["sourceDirs"] = []string{"relative/dir"}
+	f.call(t, http.MethodPut, path, request, 400)
+	request["sourceDirs"] = []string{}
+	f.call(t, http.MethodPost, "/api/v1/scripts", request, 400)
+	if items, _, err := f.store.List(context.Background()); err != nil || len(items) != 1 || !strings.Contains(string(items[0].Input), "/after") {
+		t.Fatal("rejected source directories must not create or overwrite records")
+	}
 	f.call(t, http.MethodDelete, path, nil, 200)
 	f.call(t, http.MethodDelete, path, nil, 404)
 }
