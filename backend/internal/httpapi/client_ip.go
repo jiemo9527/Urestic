@@ -24,15 +24,14 @@ var localProxyPeers = []netip.Prefix{
 // through the local reverse proxy, otherwise the TCP peer. It never trusts
 // X-Forwarded-For, which a client can prepend arbitrary values to.
 func clientIP(c *gin.Context) string {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(c.Request.RemoteAddr))
-	if err != nil {
-		host = strings.TrimSpace(c.Request.RemoteAddr)
-	}
-	peer, err := netip.ParseAddr(host)
-	if err != nil {
+	peer := peerAddr(c)
+	if !peer.IsValid() {
+		host, _, err := net.SplitHostPort(strings.TrimSpace(c.Request.RemoteAddr))
+		if err != nil {
+			host = strings.TrimSpace(c.Request.RemoteAddr)
+		}
 		return host
 	}
-	peer = peer.Unmap()
 	if trustedProxyPeer(peer) {
 		if visitor, err := netip.ParseAddr(strings.TrimSpace(c.GetHeader("CF-Connecting-IP"))); err == nil {
 			return visitor.Unmap().String()
@@ -41,7 +40,23 @@ func clientIP(c *gin.Context) string {
 	return peer.String()
 }
 
+// peerAddr is the TCP peer address; invalid when RemoteAddr is unparsable.
+func peerAddr(c *gin.Context) netip.Addr {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(c.Request.RemoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(c.Request.RemoteAddr)
+	}
+	peer, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}
+	}
+	return peer.Unmap()
+}
+
 func trustedProxyPeer(peer netip.Addr) bool {
+	if !peer.IsValid() {
+		return false
+	}
 	for _, prefix := range localProxyPeers {
 		if prefix.Contains(peer) {
 			return true

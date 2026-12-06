@@ -101,6 +101,25 @@ printf '%s' 'new-strong-password' | docker compose exec -T urestic urestic reset
 8. 把生成文件放到实际需要备份的服务器上运行。
 9. 回到“仓库管理”，打开仓库快照列表查看备份结果。
 
+## 总览与仓库占用
+
+“总览”页按仓库列出快照数、最近备份时间、实际占用、压缩前大小和压缩比，并汇总所有仓库的总占用：
+
+- 占用来自 `restic stats --mode raw-data --no-lock`，只读仓库索引、不下载备份数据，表示去重和压缩后实际存放在云存储的字节数。云厂商控制台的数字可能因未 prune 的数据、元数据或计费延迟略有不同。
+- 各仓库并发查询（最多 4 个），单仓库超时 2 分钟；某个仓库失败不影响其他仓库显示。
+- 总览结果缓存 5 分钟，占用结果缓存 30 分钟；点击“重新统计”强制刷新。删除快照、增删改仓库或导入恢复包后缓存自动失效。
+- 超过过期阈值没有新快照的仓库、主机和标签会标红。默认阈值 48 小时，可在“设置 → 过期阈值”修改，也可以为每周备份的仓库单独设置更长阈值；同一主机出现在多个仓库时取最宽松的阈值。阈值随恢复包迁移（按仓库名对应）。
+
+## 登录保护
+
+- 同一来源 IP 连续 5 次密码错误后开始锁定，锁定时间从 30 秒起逐次翻倍，最长 15 分钟；登录成功后清零。全局 15 分钟内超过 100 次失败时暂停所有登录尝试，防止换 IP 暴力破解。修改密码时校验当前密码也计入同一限制。被限制时返回 `429` 和 `Retry-After`，并记入操作日志。
+- 计数保存在服务进程内存中，重启容器会清零。
+- 会话 Cookie 为 `HttpOnly`、`SameSite=Lax`。经本机/Docker 私网反向代理访问且代理声明 HTTPS（Cloudflare `CF-Visitor` 或 `X-Forwarded-Proto: https`）时自动加 `Secure`；公网直连无法伪造该判断。代理不发送这些头时可设置环境变量 `URESTIC_COOKIE_SECURE=always`，只用 HTTP 本地访问时可设为 `never`。
+
+## 版本号
+
+镜像版本号按发布日期自动生成，格式 `YYMMDD`（台北时间），同一天的第二次及以后发布为 `YYMMDD.2`、`YYMMDD.3`……。CI 会在对应提交上打 `vYYMMDD` git tag，并额外推送同名镜像 tag 以及短 commit 与 `latest` tag。版本显示在侧边栏和“设置 → 系统”中；本地自行编译未注入版本时显示 `dev`。
+
 ## 快照批量删除与清空
 
 在“仓库管理”打开仓库快照列表后：
@@ -129,7 +148,15 @@ printf '%s' 'new-strong-password' | docker compose exec -T urestic urestic reset
 
 默认是备份模式。`python` 和 `js` 会生成备份脚本和 `repo-config.json`。
 
-`sh` 勾选通知渠道时仍是单个纯 bash 脚本，通过 `curl` 发送 Telegram、Webhook 和 Email（SMTP，465 端口走 SMTPS，其余端口要求 STARTTLS），只依赖 bash、curl 和 restic，不需要 Python；含 token 的 curl 参数经标准输入传递，不出现在进程列表。`ps1` 在勾选通知渠道时仍会额外生成 Python helper，并由 wrapper 调用。
+`sh` 勾选通知渠道时仍是单个纯 bash 脚本，通过 `curl` 发送 Telegram、Webhook 和 Email（SMTP，465 端口走 SMTPS，其余端口要求 STARTTLS），只依赖 bash、curl 和 restic，不需要 Python；含 token 的 curl 参数经标准输入传递，不出现在进程列表。`ps1` 用 PowerShell 内置的 `Invoke-RestMethod` 和 `SmtpClient` 发送通知，不需要 Python（Windows 内置 SmtpClient 不支持 465 隐式 TLS，请用 587）。`js` 只依赖 Node.js 18+ 内置模块。
+
+生成的脚本不会自动安装任何软件：找不到 restic 时直接退出并提示从 [restic 官方发布页](https://github.com/restic/restic/releases) 下载（建议 0.17 及以上）放入 PATH。
+
+备份脚本的执行顺序：`restic unlock`（只清理已失效的锁）→ 可选 `init` → `backup` → 按保留策略 `forget`（可选 `--prune`）→ 可选 `check`。每一步都检查退出码，失败时按勾选的事件发送通知并以非零状态退出，便于 cron/systemd 发现失败。
+
+可选通知事件：备份成功、备份失败、forget/prune 成功、forget/prune 失败、check 失败（需勾选“备份后执行 restic check”）、清理残留锁。`check` 的“抽检数据”对应 `--read-data-subset`（如 `5%`、`1/10`、`500M`），会下载部分数据，可能产生云存储流量费用。
+
+表单在生成前会校验：备份源目录必须是绝对路径、不含 `..` 段或控制字符；标签不能含逗号、双引号或控制字符；Cron 必须是 5 段表达式或 `@daily` 等宏；keepWithin、大小上限、抽检比例按 restic 格式校验。服务端执行同样校验，不合法时返回 `400`。
 
 `cron` 只生成一行 crontab 命令，不生成脚本或配置文件。
 
@@ -204,6 +231,7 @@ Docker Compose 默认把宿主机 rclone 配置只读挂载到：
 - `/app/data/rclone/rclone.conf` 内容。
 - 服务器保存的全部脚本记录（旧版恢复包中的浏览器脚本导入后会上传到服务器）。
 - 主题、语言等前端偏好。
+- 过期阈值设置。
 
 恢复包不包含 Web UI 管理员密码。需要恢复管理员密码时使用 `urestic reset-admin-password`。
 

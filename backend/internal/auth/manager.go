@@ -21,7 +21,10 @@ import (
 
 const CookieName = "urestic_session"
 
-var ErrAuthPasswordMissing = errors.New("admin password is required when auth is enabled")
+var (
+	ErrAuthPasswordMissing    = errors.New("admin password is required when auth is enabled")
+	ErrInvalidCurrentPassword = errors.New("current password is invalid")
+)
 
 type Manager struct {
 	cfg          config.Config
@@ -101,7 +104,7 @@ func (m *Manager) Login(_ context.Context, username string, password string) (Lo
 
 func (m *Manager) ChangePassword(currentPassword string, newPassword string) error {
 	if !m.validCredentials(m.cfg.AdminUsername, currentPassword) {
-		return errors.New("current password is invalid")
+		return ErrInvalidCurrentPassword
 	}
 	encoded, err := ResetPassword(m.cfg.DataDir, newPassword)
 	if err != nil {

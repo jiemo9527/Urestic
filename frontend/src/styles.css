@@ -276,7 +276,15 @@ button.logo-mark { padding: 0; }
 .hero-card p { max-width: 760px; margin: 0; color: var(--text-muted); line-height: 1.7; }
 .compact-hero { min-height: 190px; }
 .compact-hero h2 { font-size: clamp(1.8rem, 4vw, 3.4rem); }
-.metric-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+.metric-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; }
+.metric span { overflow-wrap: anywhere; }
+.insight-toolbar { justify-content: space-between; align-items: center; margin: 14px 0; }
+.dashboard-page > .card { margin-bottom: 14px; }
+.table-wrap { overflow-x: auto; }
+.usage-table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+.usage-table th, .usage-table td { padding: 10px 8px; text-align: left; border-bottom: 1px solid rgba(63, 63, 70, 0.45); white-space: nowrap; }
+.usage-table th { color: var(--text-muted); font-weight: 800; }
+.usage-table td:nth-child(n+3) { font-variant-numeric: tabular-nums; }
 .metric { display: grid; align-content: space-between; min-height: 150px; padding: 18px; }
 .metric span { color: var(--text-main); font-size: clamp(2.4rem, 6vw, 4rem); font-weight: 950; line-height: 1; letter-spacing: -0.08em; }
 .metric p { margin: 0; color: var(--text-muted); font-weight: 850; }

@@ -11,11 +11,15 @@ RUN npm run build
 FROM --platform=$BUILDPLATFORM golang:1.26.11-trixie AS backend-builder
 ARG TARGETOS
 ARG TARGETARCH
+# Date-based release identifier (YYMMDD or YYMMDD.N), set by CI.
+ARG URESTIC_VERSION=dev
 WORKDIR /src/backend
 COPY backend/go.mod backend/go.sum ./
 RUN go mod download
 COPY backend/ ./
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /out/urestic ./cmd/urestic
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
+    -ldflags "-X github.com/urestic/urestic/backend/internal/httpapi.Version=${URESTIC_VERSION}" \
+    -o /out/urestic ./cmd/urestic
 
 FROM debian:trixie-slim
 ARG TARGETARCH

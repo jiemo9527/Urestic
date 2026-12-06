@@ -30,11 +30,12 @@ type snapshotDeletion struct {
 }
 
 type snapshotDeletions struct {
-	mu     sync.Mutex
-	jobs   map[string]snapshotDeletion
-	active map[string]string
-	run    func(context.Context, string, []string, []string) error
-	audit  *applog.Store
+	mu       sync.Mutex
+	jobs     map[string]snapshotDeletion
+	active   map[string]string
+	run      func(context.Context, string, []string, []string) error
+	audit    *applog.Store
+	onChange func(repositoryID string)
 }
 
 type deletionTarget struct {
@@ -108,6 +109,12 @@ func (m *snapshotDeletions) start(parent context.Context, target deletionTarget,
 			m.mu.Unlock()
 		}
 		defer func() { m.mu.Lock(); delete(m.active, repo); m.mu.Unlock() }()
+		// Anything past forget changed the repository: drop cached overview/size.
+		defer func() {
+			if m.onChange != nil {
+				m.onChange(target.id)
+			}
+		}()
 		if prepare != nil {
 			if err := prepare(ctx); err != nil {
 				const summary = "快照列表已变化或无法读取，请刷新后重试；未执行删除。"

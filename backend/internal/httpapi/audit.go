@@ -60,6 +60,7 @@ var auditedRoutes = map[string]auditedRoute{
 	"POST /settings/import":               {"settings", "import_config"},
 	"GET /settings/default-variables":     {"settings", "read_default_variables"},
 	"PUT /settings/default-variables":     {"settings", "update_default_variables"},
+	"PUT /settings/stale-hours":           {"settings", "update_stale_hours"},
 	"POST /settings/rclone/update":        {"settings", "rclone_update"},
 	"POST /settings/rclone/import-config": {"settings", "rclone_import_config"},
 	"GET /settings/rclone/remotes":        {"settings", "list_rclone_remotes"},

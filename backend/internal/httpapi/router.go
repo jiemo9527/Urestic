@@ -42,6 +42,8 @@ type server struct {
 	deletions *snapshotDeletions
 	audit     *applog.Store
 	scripts   *scripts.Store
+	logins    *loginLimiter
+	insight   *insightCache
 }
 
 type loginRequest struct {
@@ -89,6 +91,14 @@ type configExport struct {
 	RcloneConfig     rcloneConfigExport   `json:"rcloneConfig"`
 	Scripts          *scriptsExport       `json:"scripts,omitempty"`
 	Client           json.RawMessage      `json:"client,omitempty"`
+	// StaleHours carries freshness thresholds keyed by repository NAME so the
+	// importer can remap them to newly created repository IDs.
+	StaleHours *staleHoursExport `json:"staleHours,omitempty"`
+}
+
+type staleHoursExport struct {
+	DefaultHours float64            `json:"defaultHours"`
+	Repositories map[string]float64 `json:"repositories"`
 }
 
 // Scripts are keyed by repository/notification names so imports can remap IDs.
@@ -170,8 +180,9 @@ type resticSnapshot struct {
 }
 
 func NewRouter(cfg config.Config, repoStore *repositories.Store, notificationStore *notifications.Store, settingsStore *settings.Store, secretManager *secrets.Manager, authManager *auth.Manager, audit *applog.Store, scriptStore *scripts.Store) *gin.Engine {
-	s := server{cfg: cfg, repos: repoStore, notify: notificationStore, settings: settingsStore, secrets: secretManager, auth: authManager, deletions: newSnapshotDeletions(), audit: audit, scripts: scriptStore}
+	s := server{cfg: cfg, repos: repoStore, notify: notificationStore, settings: settingsStore, secrets: secretManager, auth: authManager, deletions: newSnapshotDeletions(), audit: audit, scripts: scriptStore, logins: newLoginLimiter(), insight: newInsightCache()}
 	s.deletions.audit = audit
+	s.deletions.onChange = s.insight.forget
 	r := gin.New()
 	r.HandleMethodNotAllowed = true
 	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{auditPath}, Formatter: accessLog}), s.auditFailures, gin.CustomRecoveryWithWriter(nil, recoverRequest))
@@ -219,6 +230,8 @@ func NewRouter(cfg config.Config, repoStore *repositories.Store, notificationSto
 		protected.GET("/snapshot-deletions", s.latestSnapshotDeletion)
 		protected.GET("/snapshot-deletions/:id", s.snapshotDeletionStatus)
 		protected.GET("/insights", s.insights)
+		protected.GET("/settings/stale-hours", s.getStaleSettings)
+		protected.PUT("/settings/stale-hours", s.setStaleSettings)
 		protected.GET("/notifications/templates", s.notificationTemplates)
 		protected.GET("/notifications", s.listNotifications)
 		protected.POST("/notifications", s.createNotification)
@@ -259,6 +272,14 @@ func (s server) authRequired() gin.HandlerFunc {
 }
 
 func (s server) login(c *gin.Context) {
+	ip := clientIP(c)
+	if wait := s.logins.allow(ip); wait > 0 {
+		seconds := int(wait.Seconds() + 0.999)
+		c.Header("Retry-After", strconv.Itoa(seconds))
+		// auditFailures records this 429 as a failed login with the code below.
+		fail(c, http.StatusTooManyRequests, "LOGIN_RATE_LIMITED", fmt.Sprintf("登录失败次数过多，请 %d 秒后再试。", seconds))
+		return
+	}
 	var request loginRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
 		fail(c, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON request body.")
@@ -266,9 +287,11 @@ func (s server) login(c *gin.Context) {
 	}
 	result, authenticated := s.auth.Login(c.Request.Context(), strings.TrimSpace(request.Username), request.Password)
 	if !authenticated {
+		s.logins.failure(ip)
 		fail(c, http.StatusUnauthorized, "INVALID_CREDENTIALS", "管理员账号或密码错误。")
 		return
 	}
+	s.logins.success(ip)
 	s.recordRequest(c, "security", "login_success", "success", "username", result.User.Username)
 	setSessionCookie(c, result.Token, int(s.auth.TTL().Seconds()))
 	ok(c, result)
@@ -293,7 +316,7 @@ func (s server) currentUser(c *gin.Context) {
 func (s server) systemInfo(c *gin.Context) {
 	ok(c, gin.H{
 		"name":          "Urestic",
-		"version":       "260705",
+		"version":       Version,
 		"mode":          "easy-use-for-restic",
 		"language":      s.cfg.DefaultLang,
 		"dataDir":       s.cfg.DataDir,
@@ -532,6 +555,7 @@ func (s server) createRepository(c *gin.Context) {
 		s.handleRepositoryError(c, err)
 		return
 	}
+	s.insight.forget(item.ID)
 	s.recordRequest(c, "repository", "create_repository", "success", "id", item.ID, "name", item.Name, "backend", item.Backend)
 	okStatus(c, http.StatusCreated, item)
 }
@@ -559,6 +583,7 @@ func (s server) updateRepository(c *gin.Context) {
 		s.handleRepositoryError(c, err)
 		return
 	}
+	s.insight.forget(item.ID)
 	s.recordRequest(c, "repository", "update_repository", "success", "id", item.ID, "name", item.Name, "backend", item.Backend)
 	ok(c, item)
 }
@@ -575,6 +600,7 @@ func (s server) deleteRepository(c *gin.Context) {
 		s.handleRepositoryError(c, err)
 		return
 	}
+	s.insight.forget(item.ID)
 	s.recordRequest(c, "repository", "delete_repository", "success", "id", item.ID, "name", item.Name)
 	ok(c, gin.H{"deleted": true})
 }
@@ -591,12 +617,12 @@ func (s server) generateScript(c *gin.Context) {
 		return
 	}
 	setAuditTarget(c, repository.ID, repository.Name)
-	sourceDirs, err := scriptgen.NormalizeSourceDirs(request.Request)
+	normalized, err := scriptgen.Normalize(request.Request)
 	if err != nil {
-		fail(c, http.StatusBadRequest, "INVALID_SOURCE_DIRS", err.Error())
+		fail(c, http.StatusBadRequest, "INVALID_SCRIPT_OPTIONS", err.Error())
 		return
 	}
-	request.SourceDirs = sourceDirs
+	request.Request = normalized
 	inline := strings.EqualFold(strings.TrimSpace(request.SecretMode), "inline")
 	variables := map[string]string{}
 	if inline {
@@ -673,61 +699,6 @@ func (s server) deleteSnapshot(c *gin.Context) {
 	})
 	c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	s.deleteSnapshots(c)
-}
-
-func (s server) insights(c *gin.Context) {
-	repositories, err := s.repos.List(c.Request.Context())
-	if err != nil {
-		fail(c, http.StatusInternalServerError, "INSIGHTS_FAILED", "分析数据读取失败。")
-		return
-	}
-	thresholdHours := 48.0
-	now := time.Now().UTC()
-	hosts := map[string]time.Time{}
-	tags := map[string]time.Time{}
-	paths := map[string]time.Time{}
-	failures := []gin.H{}
-	snapshotCount := 0
-	for _, item := range repositories {
-		repository, err := s.repos.GetPrivate(c.Request.Context(), item.ID)
-		if err != nil {
-			s.recordRequest(c, "repository", "query_insights", "failed", "repository_id", item.ID, "repository", item.Name, "code", "REPOSITORY_READ_FAILED")
-			continue
-		}
-		snapshots, err := s.querySnapshots(c.Request.Context(), repository)
-		if err != nil {
-			s.recordRequest(c, "repository", "query_insights", "failed", "repository_id", item.ID, "repository", item.Name, "code", "SNAPSHOT_QUERY_FAILED")
-			failures = append(failures, gin.H{"repository": repository.Name, "error": err.Error()})
-			continue
-		}
-		snapshotCount += len(snapshots)
-		for _, snapshot := range snapshots {
-			parsed, err := time.Parse(time.RFC3339Nano, snapshot.Time)
-			if err != nil {
-				parsed, err = time.Parse(time.RFC3339, snapshot.Time)
-			}
-			if err != nil {
-				continue
-			}
-			rememberLatest(hosts, snapshot.Hostname, parsed)
-			for _, tag := range snapshot.Tags {
-				rememberLatest(tags, tag, parsed)
-			}
-			for _, path := range snapshot.Paths {
-				rememberLatest(paths, path, parsed)
-			}
-		}
-	}
-	ok(c, gin.H{
-		"repositoryCount": len(repositories),
-		"snapshotCount":   snapshotCount,
-		"staleHours":      thresholdHours,
-		"hosts":           insightItems(hosts, now, thresholdHours),
-		"tags":            insightItems(tags, now, thresholdHours),
-		"paths":           insightItems(paths, now, thresholdHours),
-		"failures":        failures,
-		"message":         "已按 snapshots 聚合 host/tag/path；超过 48 小时未更新会标记为过期。",
-	})
 }
 
 func (s server) notificationTemplates(c *gin.Context) {
@@ -971,6 +942,7 @@ func (s server) exportConfig(c *gin.Context) {
 		RcloneConfig:     rcloneConfig,
 		Scripts:          scriptsPayload,
 		Client:           request.Client,
+		StaleHours:       s.exportStaleHours(c.Request.Context(), items),
 	}
 	pack, err := encryptRecoveryPack(payload, request.Password)
 	if err != nil {
@@ -1138,6 +1110,10 @@ func (s server) importConfig(c *gin.Context) {
 			fail(c, http.StatusBadRequest, "CONFIG_IMPORT_FAILED", err.Error())
 			return
 		}
+		if err := s.restoreStaleHours(c.Request.Context(), request.StaleHours); err != nil {
+			fail(c, http.StatusBadRequest, "CONFIG_IMPORT_FAILED", err.Error())
+			return
+		}
 	}
 	scriptsRestored := 0
 	if request.Scripts != nil {
@@ -1147,6 +1123,7 @@ func (s server) importConfig(c *gin.Context) {
 			return
 		}
 	}
+	s.insight.invalidate()
 	s.recordRequest(c,
 		"settings", "import_config", "success",
 		"format_version", strconv.Itoa(request.FormatVersion),
@@ -1230,12 +1207,22 @@ func restoreRcloneConfig(path string, item rcloneConfigExport) (bool, bool, erro
 }
 
 func (s server) changePassword(c *gin.Context) {
+	ip := clientIP(c)
+	if wait := s.logins.allow(ip); wait > 0 {
+		seconds := int(wait.Seconds() + 0.999)
+		c.Header("Retry-After", strconv.Itoa(seconds))
+		fail(c, http.StatusTooManyRequests, "LOGIN_RATE_LIMITED", fmt.Sprintf("密码错误次数过多，请 %d 秒后再试。", seconds))
+		return
+	}
 	var request changePasswordRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
 		fail(c, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON request body.")
 		return
 	}
 	if err := s.auth.ChangePassword(request.CurrentPassword, request.NewPassword); err != nil {
+		if errors.Is(err, auth.ErrInvalidCurrentPassword) {
+			s.logins.failure(ip)
+		}
 		fail(c, http.StatusBadRequest, "PASSWORD_CHANGE_FAILED", err.Error())
 		return
 	}
@@ -1662,6 +1649,10 @@ func (s server) defaultVariables(ctx context.Context, redacted bool) (map[string
 	}
 	values := map[string]string{}
 	for _, item := range items {
+		// app_settings also stores non-variable keys (e.g. stale thresholds).
+		if !defaultVariableAllowed(item.Key) {
+			continue
+		}
 		if item.Secret {
 			if redacted {
 				values[item.Key] = "********"
@@ -1724,30 +1715,6 @@ func (s server) restoreDefaultVariables(ctx context.Context, values map[string]s
 		deleted++
 	}
 	return restored, deleted, nil
-}
-
-func rememberLatest(items map[string]time.Time, key string, value time.Time) {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return
-	}
-	if existing, ok := items[key]; !ok || value.After(existing) {
-		items[key] = value
-	}
-}
-
-func insightItems(items map[string]time.Time, now time.Time, staleHours float64) []gin.H {
-	result := []gin.H{}
-	for key, last := range items {
-		ageHours := now.Sub(last).Hours()
-		result = append(result, gin.H{
-			"name":       key,
-			"lastBackup": last,
-			"ageHours":   ageHours,
-			"stale":      ageHours > staleHours,
-		})
-	}
-	return result
 }
 
 func handleError(c *gin.Context, status int, code string, message string) {
@@ -1874,7 +1841,30 @@ func extractToken(c *gin.Context) string {
 
 func setSessionCookie(c *gin.Context, token string, maxAge int) {
 	c.SetSameSite(http.SameSiteLaxMode)
-	c.SetCookie(auth.CookieName, token, maxAge, "/", "", c.Request.TLS != nil, true)
+	c.SetCookie(auth.CookieName, token, maxAge, "/", "", requestIsHTTPS(c), true)
+}
+
+// requestIsHTTPS reports whether the browser reached us over HTTPS. TLS ends
+// at Cloudflare/Nginx, so only a trusted local proxy's headers are believed:
+// CF-Visitor (Cloudflare) or X-Forwarded-Proto. URESTIC_COOKIE_SECURE=always
+// forces the flag for deployments whose proxy sends neither.
+func requestIsHTTPS(c *gin.Context) bool {
+	if c.Request.TLS != nil {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("URESTIC_COOKIE_SECURE"))) {
+	case "always", "true", "1":
+		return true
+	case "never", "false", "0":
+		return false
+	}
+	if !trustedProxyPeer(peerAddr(c)) {
+		return false
+	}
+	if strings.Contains(strings.ReplaceAll(c.GetHeader("CF-Visitor"), " ", ""), `"scheme":"https"`) {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(strings.Split(c.GetHeader("X-Forwarded-Proto"), ",")[0]), "https")
 }
 
 func serveWeb(r *gin.Engine, webDir string) {

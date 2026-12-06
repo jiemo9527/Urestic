@@ -166,6 +166,8 @@ export interface BackupOptions {
   readConcurrency: number
   host: string
   dryRun: boolean
+  runCheck: boolean
+  checkReadDataSubset: string
 }
 
 export interface GeneratedFile {
@@ -197,11 +199,41 @@ export interface InsightSummary {
   repositoryCount: number
   snapshotCount: number
   staleHours: number
+  repositories: RepositoryInsight[]
   hosts: InsightItem[]
   tags: InsightItem[]
   paths: InsightItem[]
   failures: Array<{ repository: string; error: string }>
-  message: string
+  totalSize: number
+  generatedAt: string
+  cached: boolean
+}
+
+export interface RepositoryStats {
+  totalSize: number
+  uncompressedSize: number
+  compressionRatio: number
+  snapshotCount: number
+  checkedAt: string
+}
+
+export interface RepositoryInsight {
+  id: string
+  name: string
+  backend: string
+  snapshotCount: number
+  lastBackup: string | null
+  ageHours: number
+  staleHours: number
+  stale: boolean
+  error?: string
+  stats?: RepositoryStats
+  statsError?: string
+}
+
+export interface StaleSettings {
+  defaultHours: number
+  repositories: Record<string, number>
 }
 
 export interface InsightItem {
@@ -209,6 +241,7 @@ export interface InsightItem {
   lastBackup: string
   ageHours: number
   stale: boolean
+  staleHours: number
 }
 
 export interface NotificationChannel {
@@ -445,8 +478,16 @@ export async function getSnapshotDeletion(id: string): Promise<SnapshotDeletion>
   return request<SnapshotDeletion>(`/api/v1/snapshot-deletions/${encodeURIComponent(id)}`)
 }
 
-export async function getInsights(): Promise<InsightSummary> {
-  return request<InsightSummary>('/api/v1/insights')
+export async function getInsights(refresh = false): Promise<InsightSummary> {
+  return request<InsightSummary>('/api/v1/insights' + (refresh ? '?refresh=1' : ''))
+}
+
+export async function getStaleSettings(): Promise<StaleSettings> {
+  return request<StaleSettings>('/api/v1/settings/stale-hours')
+}
+
+export async function saveStaleSettings(settings: StaleSettings): Promise<StaleSettings> {
+  return request<StaleSettings>('/api/v1/settings/stale-hours', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings) })
 }
 
 export async function listNotificationTemplates(): Promise<NotificationTemplate[]> {

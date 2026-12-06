@@ -6,26 +6,77 @@ import (
 	"github.com/urestic/urestic/backend/internal/repositories"
 )
 
-// shellNotifyScript is the pure-bash backup script used when notifications
-// are selected. It needs only bash, curl and restic: Telegram/Webhook go over
-// HTTPS, Email over curl's SMTP support. curl options carrying secrets are fed
-// through `curl -K -` (stdin) so tokens never appear in the process list.
-func shellNotifyScript(repository repositories.Repository, request Request) string {
-	tags := shellTags(request.Tags)
+// shellScript renders the pure-bash backup script (bash + restic; curl only
+// when notifications are enabled). Every step's exit status is checked;
+// curl options carrying secrets are fed through `curl -K -` (stdin) so tokens
+// never appear in the process list.
+func shellScript(repository repositories.Repository, request Request) string {
+	if restoreMode(request) {
+		return shellRestoreScript(repository, request)
+	}
+	forget := "  return 0"
+	if hasRetention(request.Retention) {
+		forget = "  restic " + render(forgetCommand(request), shellQuote)
+	}
+	check := "  return 0"
+	if request.Options.RunCheck {
+		check = "  restic " + render(checkArgs(request.Options), shellQuote)
+	}
 	replacer := strings.NewReplacer(
 		"__REPOSITORY__", shellQuote(repositoryURL(repository, request)),
 		"__PASSWORD__", shellQuote(resticPassword(request)),
 		"__ENV_EXPORTS__", shellEnvExports(repository, request),
-		"__INIT_IF_MISSING__", map[bool]string{true: "1", false: "0"}[request.Options.InitIfMissing],
+		"__INIT_IF_MISSING__", boolFlag(request.Options.InitIfMissing),
+		"__NOTIFY_ENABLED__", boolFlag(request.Notify.Enabled),
 		"__HOST__", shellQuote(strings.TrimSpace(request.Options.Host)),
 		"__SOURCES_LABEL__", shellQuote(labelList(request.SourceDirs)),
 		"__TAGS_LABEL__", shellQuote(labelList(request.Tags)),
 		"__EVENTS__", shellQuoteAll(cleanList(request.Notify.Events)),
 		"__CHANNEL_CALLS__", shellChannelCalls(request.Notify.Channels),
-		"__BACKUP_CMD__", strings.Join(nonEmpty([]string{"restic backup", shellQuoteAll(request.SourceDirs), tags, shellBackupArgs(request.Options), "--json"}), " "),
-		"__FORGET_CMD__", strings.Join(nonEmpty([]string{"restic forget", tags, shellSelectionArgs(request.Options), retentionArgs(request.Retention)}), " "),
+		"__RESTIC_MISSING__", shellQuote(resticMissingMessage),
+		"__BACKUP_CMD__", "restic "+render(backupCommand(request), shellQuote)+" --json",
+		"__FORGET_BODY__", forget,
+		"__CHECK_BODY__", check,
+		"__RUN_FORGET__", boolFlag(hasRetention(request.Retention)),
+		"__RUN_CHECK__", boolFlag(request.Options.RunCheck),
 	)
-	return replacer.Replace(shellNotifyTemplate)
+	return replacer.Replace(shellTemplate)
+}
+
+func shellRestoreScript(repository repositories.Repository, request Request) string {
+	replacer := strings.NewReplacer(
+		"__REPOSITORY__", shellQuote(repositoryURL(repository, request)),
+		"__PASSWORD__", shellQuote(resticPassword(request)),
+		"__ENV_EXPORTS__", shellEnvExports(repository, request),
+		"__RESTIC_MISSING__", shellQuote(resticMissingMessage),
+		"__RESTORE_CMD__", "restic "+render(restoreCommand(request), shellQuote),
+	)
+	return replacer.Replace(`#!/usr/bin/env bash
+# Urestic 恢复脚本。依赖：bash、restic。
+set -euo pipefail
+
+export RESTIC_REPOSITORY=__REPOSITORY__
+export RESTIC_PASSWORD=__PASSWORD__
+__ENV_EXPORTS__
+
+if ! command -v restic >/dev/null 2>&1; then
+  echo __RESTIC_MISSING__ >&2
+  exit 1
+fi
+if ! restic cat config >/dev/null 2>&1; then
+  echo "restic 仓库尚未初始化或无法访问。请先确认仓库配置和凭据。" >&2
+  exit 1
+fi
+restic unlock
+__RESTORE_CMD__
+`)
+}
+
+func boolFlag(value bool) string {
+	if value {
+		return "1"
+	}
+	return "0"
 }
 
 func labelList(values []string) string {
@@ -39,41 +90,15 @@ func labelList(values []string) string {
 func shellChannelCalls(channels []NotifyChannel) string {
 	lines := []string{}
 	for _, channel := range channels {
-		settings := channel.Settings
-		name := strings.TrimSpace(channel.Name)
-		if name == "" {
-			name = channel.Type
-		}
-		var args []string
-		switch channel.Type {
-		case "telegram":
-			args = []string{"send_telegram", settings["bot_token"], settings["chat_id"]}
-		case "email":
-			from := settings["from"]
-			if strings.TrimSpace(from) == "" {
-				from = settings["username"]
-			}
-			args = []string{"send_email", settings["host"], settings["port"], settings["username"], settings["password"], from, settings["to"]}
-		case "webhook":
-			args = []string{"send_webhook", settings["url"], settings["token"]}
-		default:
+		call, fields := channelCall(channel)
+		if call == "" {
 			continue
 		}
-		quoted := []string{args[0]}
-		fields := map[string][]string{
-			"telegram": {"bot_token", "chat_id"},
-			"email":    {"host", "port", "username", "password", "from", "to"},
-			"webhook":  {"url", "token"},
-		}[channel.Type]
-		for index, value := range args[1:] {
-			value = strings.TrimSpace(value)
-			if value == "********" {
-				// Placeholder mode: secrets are masked; ask the operator to fill them in.
-				value = "<填写 " + fields[index] + ">"
-			}
-			quoted = append(quoted, shellQuote(value))
+		quoted := []string{call}
+		for _, field := range fields {
+			quoted = append(quoted, shellQuote(field))
 		}
-		lines = append(lines, "  "+strings.Join(quoted, " ")+` "$event" "$title" "$body" || echo "通知发送失败: "`+shellQuote(name)+` >&2`)
+		lines = append(lines, "  "+strings.Join(quoted, " ")+` "$event" "$title" "$body" || echo "通知发送失败: "`+shellQuote(channelName(channel))+` >&2`)
 	}
 	if len(lines) == 0 {
 		return `  echo "通知已启用，但没有可用渠道。"`
@@ -81,8 +106,45 @@ func shellChannelCalls(channels []NotifyChannel) string {
 	return strings.Join(lines, "\n")
 }
 
-const shellNotifyTemplate = `#!/usr/bin/env bash
-# Urestic 备份脚本（带结果通知）。依赖：bash、curl、restic。
+func channelName(channel NotifyChannel) string {
+	if name := strings.TrimSpace(channel.Name); name != "" {
+		return name
+	}
+	return channel.Type
+}
+
+// channelCall returns the sender function name and its ordered settings.
+// Masked secrets (placeholder mode) become "<填写 field>" placeholders.
+func channelCall(channel NotifyChannel) (string, []string) {
+	settings := channel.Settings
+	var call string
+	var keys []string
+	switch channel.Type {
+	case "telegram":
+		call, keys = "send_telegram", []string{"bot_token", "chat_id"}
+	case "email":
+		call, keys = "send_email", []string{"host", "port", "username", "password", "from", "to"}
+	case "webhook":
+		call, keys = "send_webhook", []string{"url", "token"}
+	default:
+		return "", nil
+	}
+	fields := make([]string, 0, len(keys))
+	for _, key := range keys {
+		value := strings.TrimSpace(settings[key])
+		if key == "from" && value == "" {
+			value = strings.TrimSpace(settings["username"])
+		}
+		if value == "********" {
+			value = "<填写 " + key + ">"
+		}
+		fields = append(fields, value)
+	}
+	return call, fields
+}
+
+const shellTemplate = `#!/usr/bin/env bash
+# Urestic 备份脚本。依赖：bash、restic；启用通知时还需要 curl。
 set -uo pipefail
 
 export RESTIC_REPOSITORY=__REPOSITORY__
@@ -90,10 +152,13 @@ export RESTIC_PASSWORD=__PASSWORD__
 __ENV_EXPORTS__
 
 INIT_IF_MISSING=__INIT_IF_MISSING__
+NOTIFY_ENABLED=__NOTIFY_ENABLED__
 NOTIFY_HOST=__HOST__
 SOURCES_LABEL=__SOURCES_LABEL__
 TAGS_LABEL=__TAGS_LABEL__
 NOTIFY_EVENTS=(__EVENTS__)
+RUN_FORGET=__RUN_FORGET__
+RUN_CHECK=__RUN_CHECK__
 TELEGRAM_API="${URESTIC_TELEGRAM_API:-https://api.telegram.org}"
 
 WORK_DIR="$(mktemp -d)"
@@ -206,6 +271,7 @@ send_email() {
 
 notify_wanted() {
   local event="$1" item
+  [ "$NOTIFY_ENABLED" = "1" ] || return 1
   [ "${#NOTIFY_EVENTS[@]}" -eq 0 ] && return 0
   for item in "${NOTIFY_EVENTS[@]}"; do
     [ "$item" = "$event" ] && return 0
@@ -232,11 +298,11 @@ notify() {
   notify_channels "$event" "$title" "$body"
 }
 
-# Runs a command, keeps its stderr for the notification error summary.
+# Runs a command with live stdout; keeps stdout/stderr for summaries.
 run_step() {
   local rc
-  "$@" 2> "$WORK_DIR/stderr"
-  rc=$?
+  "$@" 2> "$WORK_DIR/stderr" | tee "$WORK_DIR/stdout"
+  rc=${PIPESTATUS[0]}
   cat "$WORK_DIR/stderr" >&2
   if [ "$rc" -ne 0 ]; then
     LAST_ERROR="$(tail -n 5 "$WORK_DIR/stderr" | cut -c1-500)"
@@ -245,25 +311,26 @@ run_step() {
   return "$rc"
 }
 
+do_backup() {
+  __BACKUP_CMD__
+}
+
+do_forget() {
+__FORGET_BODY__
+}
+
+do_check() {
+__CHECK_BODY__
+}
+
 fail_backup() {
   echo "备份失败: $LAST_ERROR" >&2
   notify backup_failed "❌ Urestic 备份失败" "错误: $LAST_ERROR"
   exit 1
 }
 
-ensure_restic() {
-  if command -v restic >/dev/null 2>&1; then return 0; fi
-  echo "未检测到 restic，尝试自动安装..."
-  if command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y restic && return 0; fi
-  if command -v dnf >/dev/null 2>&1; then dnf install -y restic && return 0; fi
-  if command -v yum >/dev/null 2>&1; then yum install -y restic && return 0; fi
-  if command -v apk >/dev/null 2>&1; then apk add restic && return 0; fi
-  if command -v brew >/dev/null 2>&1; then brew install restic && return 0; fi
-  return 1
-}
-
-if ! ensure_restic; then
-  LAST_ERROR="无法自动安装 restic，请手动安装后重试。"
+if ! command -v restic >/dev/null 2>&1; then
+  LAST_ERROR=__RESTIC_MISSING__
   fail_backup
 fi
 if ! restic cat config >/dev/null 2>&1; then
@@ -271,31 +338,39 @@ if ! restic cat config >/dev/null 2>&1; then
     echo "未检测到已初始化的 restic 仓库，执行 restic init..."
     run_step restic init || fail_backup
   else
-    LAST_ERROR="restic 仓库尚未初始化。请启用 initIfMissing 或先手动运行 restic init。"
+    LAST_ERROR="restic 仓库尚未初始化或无法访问。请先确认仓库配置和凭据，或启用 initIfMissing。"
     fail_backup
   fi
 fi
 run_step restic unlock || fail_backup
-
-__BACKUP_CMD__ 2> "$WORK_DIR/stderr" | tee "$WORK_DIR/backup.json"
-rc=${PIPESTATUS[0]}
-cat "$WORK_DIR/stderr" >&2
-if [ "$rc" -ne 0 ]; then
-  LAST_ERROR="$(tail -n 5 "$WORK_DIR/stderr" | cut -c1-500)"
-  [ -n "$LAST_ERROR" ] || LAST_ERROR="restic backup 失败（退出码 $rc）"
-  fail_backup
+removed="$(sed -n 's/.*successfully removed \([0-9]*\) locks.*/\1/p' "$WORK_DIR/stdout" | tail -n 1)"
+if [ -n "$removed" ] && [ "$removed" != "0" ]; then
+  notify unlock_performed "🔓 Urestic 已清理残留锁" "清理锁数量: $removed"
 fi
-summary="$(grep '"message_type":"summary"' "$WORK_DIR/backup.json" | tail -n 1)"
+
+# --json prints one JSON object per line; the summary line carries snapshot ID and size.
+run_step do_backup || fail_backup
+summary="$(grep '"message_type":"summary"' "$WORK_DIR/stdout" | tail -n 1)"
 SNAPSHOT_ID="$(printf '%s' "$summary" | sed -n 's/.*"snapshot_id":"\([0-9a-f]*\)".*/\1/p')"
 DATA_ADDED="$(printf '%s' "$summary" | sed -n 's/.*"data_added":\([0-9]*\).*/\1/p')"
-
-if ! run_step __FORGET_CMD__; then
-  notify forget_prune_failed "⚠️ Urestic 保留清理失败" "错误: $LAST_ERROR"
-  exit 1
-fi
-
 details="耗时: ${SECONDS}s"
 [ -n "$DATA_ADDED" ] && details="$details"$'\n'"新增数据: $(human_bytes "$DATA_ADDED")"
 [ -n "$SNAPSHOT_ID" ] && details="$details"$'\n'"快照: ${SNAPSHOT_ID:0:8}"
+
+if [ "$RUN_FORGET" = "1" ]; then
+  if ! run_step do_forget; then
+    notify forget_prune_failed "⚠️ Urestic 保留清理失败" "错误: $LAST_ERROR"$'\n'"$details"
+    exit 1
+  fi
+  notify forget_prune_success "🧹 Urestic 保留清理完成" "$details"
+fi
+
+if [ "$RUN_CHECK" = "1" ]; then
+  if ! run_step do_check; then
+    notify check_failed "⚠️ Urestic 仓库检查失败" "错误: $LAST_ERROR"$'\n'"$details"
+    exit 1
+  fi
+fi
+
 notify backup_success "✅ Urestic 备份成功" "$details"
 `

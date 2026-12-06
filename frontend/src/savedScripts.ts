@@ -38,7 +38,8 @@ export function scriptInput(value: unknown): ScriptGenerateInput {
       excludeCloudFiles: options.excludeCloudFiles === true, oneFileSystem: options.oneFileSystem === true,
       useFsSnapshot: options.useFsSnapshot === true, compression: text(options.compression),
       uploadLimitKB: count(options.uploadLimitKB), downloadLimitKB: count(options.downloadLimitKB),
-      readConcurrency: count(options.readConcurrency), host: text(options.host), dryRun: options.dryRun === true
+      readConcurrency: count(options.readConcurrency), host: text(options.host), dryRun: options.dryRun === true,
+      runCheck: options.runCheck === true, checkReadDataSubset: text(options.checkReadDataSubset)
     },
     retention: {
       keepLast: count(retention.keepLast), keepDaily: count(retention.keepDaily), keepWeekly: count(retention.keepWeekly),

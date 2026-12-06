@@ -16,6 +16,9 @@ import {
   updateScriptFile,
   getCurrentUser,
   getInsights,
+  getStaleSettings,
+  saveStaleSettings,
+  type StaleSettings,
   getRcloneStatus,
   getSystemInfo,
   importRcloneConfig,
@@ -59,7 +62,7 @@ import { legacyScriptInput, readLegacyFiles, readSavedScripts, scriptInput, type
 
 type View = 'dashboard' | 'repositories' | 'builder' | 'notifications' | 'settings'
 type Theme = 'dark' | 'light'
-type SettingSection = 'system' | 'rclone' | 'recovery' | 'password' | 'logs'
+type SettingSection = 'system' | 'freshness' | 'rclone' | 'recovery' | 'password' | 'logs'
 type RepositoryCheck = { status: 'valid' | 'invalid' | 'checking'; message: string; count?: number; checkedAt?: string }
 type FileSelection = { scriptId: string; name: string }
 
@@ -81,6 +84,8 @@ const backends = ref<BackendTemplate[]>([])
 const repositories = ref<Repository[]>([])
 const snapshots = ref<Snapshot[]>([])
 const insights = ref<InsightSummary | null>(null)
+const insightsLoading = ref(false)
+const staleForm = reactive<{ defaultHours: number; repositories: Record<string, number | ''> }>({ defaultHours: 48, repositories: {} })
 const notificationTemplates = ref<NotificationTemplate[]>([])
 const notifications = ref<NotificationChannel[]>([])
 const generatedFiles = ref<SavedGeneratedFile[]>([])
@@ -149,6 +154,8 @@ const defaultBuilderForm = {
   readConcurrency: 0,
   host: '',
   dryRun: false,
+  runCheck: false,
+  checkReadDataSubset: '',
   keepLast: 15,
   keepDaily: 7,
   keepWeekly: 3,
@@ -159,7 +166,10 @@ const defaultBuilderForm = {
   notifyChannelIds: [] as string[],
   notifyOnSuccess: false,
   notifyOnBackupFailed: true,
-  notifyOnPruneFailed: true
+  notifyOnPruneFailed: true,
+  notifyOnPruneSuccess: false,
+  notifyOnCheckFailed: true,
+  notifyOnUnlock: false
 }
 const builderForm = reactive({ ...defaultBuilderForm })
 const snapshotForm = reactive({ repositoryId: '' })
@@ -180,6 +190,7 @@ const menuItems: Array<{ key: View; labelKey: string }> = [
 ]
 const settingsSections: Array<{ key: SettingSection; labelKey: string }> = [
   { key: 'system', labelKey: 'settingsSystem' },
+  { key: 'freshness', labelKey: 'settingsFreshness' },
   { key: 'rclone', labelKey: 'settingsRclone' },
   { key: 'recovery', labelKey: 'settingsRecovery' },
   { key: 'password', labelKey: 'settingsPassword' },
@@ -199,6 +210,8 @@ const legacyScriptInputs = computed(() => new Map(generatedFiles.value.map((file
 const missingScriptNotifications = computed(() => builderForm.notifyChannelIds.filter((id) => !notifications.value.some((item) => item.id === id)))
 const activeSnapshotRepository = computed(() => activeRepositoryModal.value || repositories.value.find((item) => item.id === snapshotForm.repositoryId) || null)
 const staleHosts = computed(() => (insights.value?.hosts || []).filter((item) => item.stale))
+const staleRepositories = computed(() => (insights.value?.repositories || []).filter((item) => item.stale && !item.error))
+const repositoryInsights = computed(() => new Map((insights.value?.repositories || []).map((item) => [item.id, item])))
 const scriptTypeOptions = computed(() => builderForm.restoreMode ? ['python', 'js', 'sh', 'ps1'] : ['python', 'js', 'sh', 'ps1', 'cron'])
 const languageToggleLabel = computed(() => locale.value === 'zh-CN' ? 'EN' : '中')
 const languageToggleTitle = computed(() => locale.value === 'zh-CN' ? t('app.switchToEnglish') : t('app.switchToChinese'))
@@ -208,6 +221,9 @@ const notifyEvents = computed(() => {
   if (builderForm.notifyOnSuccess) events.push('backup_success')
   if (builderForm.notifyOnBackupFailed) events.push('backup_failed')
   if (builderForm.notifyOnPruneFailed) events.push('forget_prune_failed')
+  if (builderForm.notifyOnPruneSuccess) events.push('forget_prune_success')
+  if (builderForm.notifyOnCheckFailed && builderForm.runCheck) events.push('check_failed')
+  if (builderForm.notifyOnUnlock) events.push('unlock_performed')
   return events
 })
 const filteredSnapshots = computed(() => {
@@ -334,6 +350,68 @@ function sourceDirsError(dirs: string[]): string {
     if (dir.split(/[\\/]/).includes('..')) return t('app.sourceDirsDotDot', { path: dir })
   }
   return ''
+}
+
+const cronMonths = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+const cronDays = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
+const cronLimits: Array<[number, number]> = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]]
+
+// Mirrors backend scriptgen.NormalizeCron.
+function cronValid(expression: string): boolean {
+  const value = expression.trim().replace(/\s+/g, ' ')
+  if (!value) return true
+  if (value.startsWith('@')) return ['@yearly', '@annually', '@monthly', '@weekly', '@daily', '@midnight', '@hourly'].includes(value.toLowerCase())
+  const fields = value.split(' ')
+  if (fields.length !== 5) return false
+  const number = (text: string, index: number) => {
+    const names = index === 3 ? cronMonths : index === 4 ? cronDays : []
+    const named = names.indexOf(text.toLowerCase())
+    if (named >= 0) return index === 3 ? named + 1 : named
+    if (!/^\d+$/.test(text)) return NaN
+    const n = Number(text)
+    return n >= cronLimits[index][0] && n <= cronLimits[index][1] ? n : NaN
+  }
+  return fields.every((field, index) => field.split(',').every((part) => {
+    if (!part) return false
+    const [base, step, ...rest] = part.split('/')
+    if (rest.length || (step !== undefined && !(/^\d+$/.test(step) && Number(step) >= 1 && Number(step) <= cronLimits[index][1]))) return false
+    if (base === '*') return true
+    const [low, high, ...extra] = base.split('-')
+    if (extra.length) return false
+    const lowValue = number(low, index)
+    if (Number.isNaN(lowValue)) return false
+    if (high === undefined) return true
+    const highValue = number(high, index)
+    return !Number.isNaN(highValue) && lowValue <= highValue
+  }))
+}
+
+function scriptOptionsError(): string {
+  const tags = parseList(builderForm.tagsText)
+  const badTag = tags.find((tag) => /[",\u0000-\u001f\u007f]/.test(tag) || tag.length > 128)
+  if (badTag) return t('app.tagInvalid', { tag: badTag })
+  if (!builderForm.restoreMode && builderForm.scriptType === 'cron' && !cronValid(builderForm.cron)) return t('app.cronInvalid', { cron: builderForm.cron })
+  if (builderForm.keepWithin.trim() && !/^(\d+[ymdh])+$/.test(builderForm.keepWithin.trim())) return t('app.keepWithinInvalid', { value: builderForm.keepWithin })
+  if (builderForm.host.trim() && (/\s/.test(builderForm.host.trim()) || builderForm.host.trim().startsWith('-'))) return t('app.hostInvalid', { host: builderForm.host })
+  if (builderForm.excludeLargerThan.trim() && !/^\d+[kKmMgGtT]?$/.test(builderForm.excludeLargerThan.trim())) return t('app.excludeLargerThanInvalid', { value: builderForm.excludeLargerThan })
+  if (builderForm.runCheck && builderForm.checkReadDataSubset.trim() && !/^(\d+(\.\d+)?%|\d+\/\d+|\d+[kKmMgGtT])$/.test(builderForm.checkReadDataSubset.trim())) return t('app.checkSubsetInvalid', { value: builderForm.checkReadDataSubset })
+  return ''
+}
+
+function formatBytes(value?: number): string {
+  if (value === undefined || value === null || Number.isNaN(value)) return '-'
+  let size = value
+  for (const unit of ['B', 'KiB', 'MiB', 'GiB', 'TiB']) {
+    if (size < 1024 || unit === 'TiB') return `${size.toFixed(unit === 'B' ? 0 : 2)} ${unit}`
+    size /= 1024
+  }
+  return '-'
+}
+
+function formatAge(hours: number): string {
+  if (hours < 1) return t('app.ageMinutes', { count: Math.max(1, Math.round(hours * 60)) })
+  if (hours < 48) return t('app.ageHours', { count: Math.round(hours) })
+  return t('app.ageDays', { count: Math.round(hours / 24) })
 }
 
 function backendClass(backend: string) {
@@ -556,13 +634,45 @@ async function loadData() {
   void refreshInsights()
 }
 
-async function refreshInsights() {
+async function refreshInsights(force = false) {
+  insightsLoading.value = true
   try {
-    insights.value = await getInsights()
+    insights.value = await getInsights(force)
   } catch (error) {
     if (!errorMessage.value) {
       errorMessage.value = error instanceof Error ? error.message : String(error)
     }
+  } finally {
+    insightsLoading.value = false
+  }
+}
+
+async function loadStaleSettings() {
+  try {
+    const settings = await getStaleSettings()
+    staleForm.defaultHours = settings.defaultHours
+    staleForm.repositories = Object.fromEntries(repositories.value.map((item) => [item.id, settings.repositories[item.id] ?? '']))
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : String(error)
+  }
+}
+
+async function submitStaleSettings() {
+  pending.value = 'stale-settings'
+  errorMessage.value = ''
+  feedback.value = ''
+  try {
+    const payload: StaleSettings = { defaultHours: Number(staleForm.defaultHours), repositories: {} }
+    for (const [id, hours] of Object.entries(staleForm.repositories)) {
+      if (hours !== '' && Number(hours) > 0) payload.repositories[id] = Number(hours)
+    }
+    await saveStaleSettings(payload)
+    feedback.value = t('app.staleSettingsSaved')
+    void refreshInsights(true)
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    pending.value = ''
   }
 }
 
@@ -799,6 +909,10 @@ function setSettingsSection(section: SettingSection) {
   activeSettingsSection.value = section
 }
 
+watch(() => activeSettingsSection.value, (section) => {
+  if (section === 'freshness') void loadStaleSettings()
+}, { immediate: true })
+
 async function loadLogPage(cursors = logCursors.value, filters = appliedLogFilters) {
   if (logLoading.value) return
   const request = new AbortController()
@@ -862,10 +976,14 @@ function applyScriptInput(input: ScriptGenerateInput) {
     oneFileSystem: options.oneFileSystem, useFsSnapshot: options.useFsSnapshot, compression: options.compression,
     uploadLimitKB: options.uploadLimitKB, downloadLimitKB: options.downloadLimitKB, readConcurrency: options.readConcurrency,
     host: options.host, dryRun: options.dryRun,
+    runCheck: options.runCheck === true, checkReadDataSubset: options.checkReadDataSubset || '',
     notifyChannelIds: notify.enabled ? [...notify.channelIds] : [],
     notifyOnSuccess: notify.enabled ? notify.events.includes('backup_success') : defaultBuilderForm.notifyOnSuccess,
     notifyOnBackupFailed: notify.enabled ? notify.events.includes('backup_failed') : defaultBuilderForm.notifyOnBackupFailed,
-    notifyOnPruneFailed: notify.enabled ? notify.events.includes('forget_prune_failed') : defaultBuilderForm.notifyOnPruneFailed
+    notifyOnPruneFailed: notify.enabled ? notify.events.includes('forget_prune_failed') : defaultBuilderForm.notifyOnPruneFailed,
+    notifyOnPruneSuccess: notify.enabled ? notify.events.includes('forget_prune_success') : defaultBuilderForm.notifyOnPruneSuccess,
+    notifyOnCheckFailed: notify.enabled ? notify.events.includes('check_failed') : defaultBuilderForm.notifyOnCheckFailed,
+    notifyOnUnlock: notify.enabled ? notify.events.includes('unlock_performed') : defaultBuilderForm.notifyOnUnlock
   })
   errorMessage.value = ''
   feedback.value = ''
@@ -891,13 +1009,11 @@ function editLegacyScript(file: SavedGeneratedFile) {
 async function submitGenerate() {
   if (pending.value === 'generate') return
   const sourceDirs = builderForm.restoreMode ? [] : parseList(builderForm.sourceDirsText)
-  if (!builderForm.restoreMode) {
-    const invalid = sourceDirsError(sourceDirs)
-    if (invalid) {
-      feedback.value = ''
-      errorMessage.value = invalid
-      return
-    }
+  const invalid = (builderForm.restoreMode ? '' : sourceDirsError(sourceDirs)) || scriptOptionsError()
+  if (invalid) {
+    feedback.value = ''
+    errorMessage.value = invalid
+    return
   }
   const id = editingScriptId.value
   const update = !!id
@@ -931,7 +1047,9 @@ async function submitGenerate() {
         downloadLimitKB: Number(builderForm.downloadLimitKB) || 0,
         readConcurrency: Number(builderForm.readConcurrency) || 0,
         host: builderForm.host,
-        dryRun: builderForm.dryRun
+        dryRun: builderForm.dryRun,
+        runCheck: builderForm.runCheck,
+        checkReadDataSubset: builderForm.runCheck ? builderForm.checkReadDataSubset : ''
       },
       retention: {
         keepLast: Number(builderForm.keepLast) || 0,
@@ -1357,7 +1475,7 @@ onUnmounted(() => {
     <aside class="sidebar">
       <div class="brand-block">
         <button class="logo-mark" type="button" title="Urestic" @click="go('dashboard')">U</button>
-        <span class="version-chip">v{{ systemInfo?.version || '260705' }}</span>
+        <span class="version-chip">v{{ systemInfo?.version || '-' }}</span>
       </div>
       <nav class="sidebar-nav">
         <button v-for="item in menuItems" :key="item.key" :class="{ active: activeView === item.key }" type="button" :title="`${t(`app.${item.labelKey}`)} · ${viewPath(item.key)}`" @click="go(item.key)">
@@ -1391,22 +1509,52 @@ onUnmounted(() => {
         <div class="metric-grid">
           <article class="metric"><span>{{ repositories.length }}</span><p>{{ t('app.repositoryConfigs') }}</p></article>
           <article class="metric"><span>{{ insights?.snapshotCount || 0 }}</span><p>{{ t('app.snapshotRecords') }}</p></article>
+          <article class="metric"><span>{{ formatBytes(insights?.totalSize) }}</span><p>{{ t('app.totalStorage') }}</p></article>
           <article class="metric"><span>{{ insights?.failures.length || 0 }}</span><p>{{ t('app.queryFailures') }}</p></article>
-          <article class="metric"><span>{{ staleHosts.length }}</span><p>{{ t('app.staleHosts48h') }}</p></article>
+          <article class="metric"><span>{{ staleRepositories.length + staleHosts.length }}</span><p>{{ t('app.staleItems') }}</p></article>
         </div>
+        <div class="action-row insight-toolbar">
+          <span class="muted">{{ insights ? t('app.insightsGeneratedAt', { time: formatDate(insights.generatedAt) }) + (insights.cached ? ' · ' + t('app.insightsCached') : '') : '' }}</span>
+          <button class="ghost" type="button" :disabled="insightsLoading" @click="refreshInsights(true)">{{ insightsLoading ? t('app.refreshing') : t('app.refreshInsights') }}</button>
+        </div>
+        <article class="card">
+          <h3>{{ t('app.repositoryUsage') }}</h3>
+          <div class="table-wrap">
+            <table class="usage-table">
+              <thead><tr><th>{{ t('app.repositoryName') }}</th><th>{{ t('app.backend') }}</th><th>{{ t('app.snapshotRecords') }}</th><th>{{ t('app.lastBackup') }}</th><th>{{ t('app.storedSize') }}</th><th>{{ t('app.rawSize') }}</th><th>{{ t('app.compressionRatio') }}</th></tr></thead>
+              <tbody>
+                <tr v-for="item in insights?.repositories || []" :key="item.id">
+                  <td>{{ item.name }}</td>
+                  <td><b :class="['backend-badge', backendClass(item.backend)]">{{ item.backend }}</b></td>
+                  <td>{{ item.error ? '-' : item.snapshotCount }}</td>
+                  <td>
+                    <b v-if="item.error" class="bad">{{ t('app.queryFailed') }}</b>
+                    <b v-else-if="!item.lastBackup" class="bad">{{ t('app.noSnapshotsYet') }}</b>
+                    <span v-else :class="{ bad: item.stale }">{{ formatAge(item.ageHours) }} <small class="muted">/ {{ item.staleHours }}h</small></span>
+                  </td>
+                  <td>{{ item.stats ? formatBytes(item.stats.totalSize) : (item.statsError ? t('app.queryFailed') : '-') }}</td>
+                  <td>{{ item.stats ? formatBytes(item.stats.uncompressedSize) : '-' }}</td>
+                  <td>{{ item.stats && item.stats.compressionRatio ? item.stats.compressionRatio.toFixed(2) + '×' : '-' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p v-if="!insights && insightsLoading" class="muted">{{ t('app.refreshing') }}</p>
+          <p v-else-if="repositories.length === 0" class="muted">{{ t('app.noRepositories') }}</p>
+          <p class="hint">{{ t('app.repositoryUsageHint') }}</p>
+        </article>
         <div class="panel-grid">
           <article class="card">
-            <h3>{{ t('app.recentRepositories') }}</h3>
-            <div v-for="repository in repositories.slice(0, 5)" :key="repository.id" class="mini-row">
-              <span>{{ repository.name }}</span><b :class="['backend-badge', backendClass(repository.backend)]">{{ repository.backend }}</b>
-            </div>
-            <p v-if="repositories.length === 0" class="muted">{{ t('app.noRepositories') }}</p>
+            <h3>{{ t('app.needsAttention') }}</h3>
+            <div v-for="item in staleRepositories" :key="item.id" class="mini-row"><span>{{ t('app.repositoryLabel') }} · {{ item.name }}</span><b class="bad">{{ item.lastBackup ? formatAge(item.ageHours) : t('app.noSnapshotsYet') }}</b></div>
+            <div v-for="item in staleHosts.slice(0, 8)" :key="item.name" class="mini-row"><span>{{ t('app.hostLabel') }} · {{ item.name }}</span><b class="bad">{{ formatAge(item.ageHours) }}</b></div>
+            <div v-for="item in insights?.failures || []" :key="item.repository" class="mini-row"><span>{{ item.repository }}</span><b class="bad">{{ t('app.queryFailed') }}</b></div>
+            <p v-if="staleRepositories.length === 0 && staleHosts.length === 0 && (insights?.failures.length || 0) === 0" class="muted">{{ t('app.noAttentionNeeded') }}</p>
           </article>
           <article class="card">
-            <h3>{{ t('app.needsAttention') }}</h3>
-            <div v-for="item in staleHosts.slice(0, 5)" :key="item.name" class="mini-row"><span>{{ item.name }}</span><b class="bad">{{ Math.round(item.ageHours) }}h</b></div>
-            <div v-for="item in insights?.failures || []" :key="item.repository" class="mini-row"><span>{{ item.repository }}</span><b class="bad">{{ t('app.queryFailed') }}</b></div>
-            <p v-if="staleHosts.length === 0 && (insights?.failures.length || 0) === 0" class="muted">{{ t('app.noAttentionNeeded') }}</p>
+            <h3>{{ t('app.tagFreshness') }}</h3>
+            <div v-for="item in (insights?.tags || []).slice(0, 8)" :key="item.name" class="mini-row"><span>{{ item.name }}</span><b :class="{ bad: item.stale }">{{ formatAge(item.ageHours) }}</b></div>
+            <p v-if="(insights?.tags.length || 0) === 0" class="muted">{{ t('app.noTags') }}</p>
           </article>
         </div>
       </section>
@@ -1505,7 +1653,10 @@ onUnmounted(() => {
               <label class="checkbox"><input v-model="builderForm.oneFileSystem" type="checkbox" /> {{ t('app.oneFileSystem') }}</label>
               <label class="checkbox"><input v-model="builderForm.useFsSnapshot" type="checkbox" /> Windows VSS</label>
               <label class="checkbox"><input v-model="builderForm.dryRun" type="checkbox" /> {{ t('app.dryRun') }}</label>
+              <label v-if="!builderForm.restoreMode && builderForm.scriptType !== 'cron'" class="checkbox"><input v-model="builderForm.runCheck" type="checkbox" /> {{ t('app.runCheck') }}</label>
             </div>
+            <label v-if="builderForm.runCheck && !builderForm.restoreMode && builderForm.scriptType !== 'cron'">{{ t('app.checkReadDataSubset') }}<input v-model="builderForm.checkReadDataSubset" placeholder="5%" /></label>
+            <p v-if="builderForm.runCheck && !builderForm.restoreMode && builderForm.scriptType !== 'cron'" class="hint">{{ t('app.runCheckHint') }}</p>
           </details>
 
           <details v-if="!builderForm.restoreMode" class="option-panel" open>
@@ -1533,6 +1684,9 @@ onUnmounted(() => {
                 <label class="checkbox"><input v-model="builderForm.notifyOnSuccess" type="checkbox" /> {{ t('app.successNotification') }}</label>
                 <label class="checkbox"><input v-model="builderForm.notifyOnBackupFailed" type="checkbox" /> {{ t('app.backupFailedNotification') }}</label>
                 <label class="checkbox"><input v-model="builderForm.notifyOnPruneFailed" type="checkbox" /> {{ t('app.pruneFailedNotification') }}</label>
+                <label class="checkbox"><input v-model="builderForm.notifyOnPruneSuccess" type="checkbox" /> {{ t('app.pruneSuccessNotification') }}</label>
+                <label class="checkbox"><input v-model="builderForm.notifyOnCheckFailed" type="checkbox" :disabled="!builderForm.runCheck" /> {{ t('app.checkFailedNotification') }}</label>
+                <label class="checkbox"><input v-model="builderForm.notifyOnUnlock" type="checkbox" /> {{ t('app.unlockNotification') }}</label>
               </div>
             </div>
           </details>
@@ -1627,6 +1781,16 @@ onUnmounted(() => {
             <div><dt>DB</dt><dd>{{ systemInfo.databasePath }}</dd></div>
           </dl>
         </article>
+
+        <form v-if="activeSettingsSection === 'freshness'" class="card settings-panel" @submit.prevent="submitStaleSettings">
+          <div class="section-title"><p class="eyebrow">freshness</p><h2>{{ t('app.settingsFreshness') }}</h2><p>{{ t('app.staleSettingsHint') }}</p></div>
+          <label>{{ t('app.staleDefaultHours') }}<input v-model.number="staleForm.defaultHours" type="number" min="1" max="8784" required /></label>
+          <div class="retention-grid">
+            <label v-for="item in repositories" :key="item.id">{{ item.name }}<input v-model.number="staleForm.repositories[item.id]" type="number" min="1" max="8784" :placeholder="t('app.staleUseDefault', { hours: staleForm.defaultHours })" /></label>
+          </div>
+          <p v-if="repositories.length === 0" class="muted">{{ t('app.noRepositories') }}</p>
+          <div class="action-row settings-actions"><button class="primary" type="submit" :disabled="pending === 'stale-settings'">{{ pending === 'stale-settings' ? t('app.processing') : t('app.save') }}</button></div>
+        </form>
 
         <article v-if="activeSettingsSection === 'rclone'" class="card settings-panel">
           <div class="section-title"><p class="eyebrow">rclone</p><h2>{{ t('app.rcloneEnvironment') }}</h2><p>{{ t('app.rcloneEnvironmentHint') }}</p></div>
