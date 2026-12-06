@@ -106,11 +106,6 @@ func Generate(repository repositories.Repository, request Request) Result {
 		}}
 	case "sh":
 		files := []File{{Name: nameBase + "-" + scriptSuffix + ".sh", Language: "bash", Content: shellScript(repository, request)}}
-		if !restoreMode(request) && request.Notify.Enabled {
-			helperName := nameBase + "-backup.py"
-			files[0].Content = shellPythonWrapper(helperName)
-			files = append(files, File{Name: helperName, Language: "python", Content: pythonScript(configName)})
-		}
 		files = append(files, File{Name: configName, Language: "json", Content: pythonConfig(repository, request)})
 		return Result{Files: files}
 	case "ps1":
@@ -593,23 +588,6 @@ if __name__ == '__main__':
 	return strings.ReplaceAll(script, "__CONFIG_FILE__", configName)
 }
 
-func shellPythonWrapper(helperName string) string {
-	return fmt.Sprintf(`#!/usr/bin/env bash
-set -euo pipefail
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PYTHON_SCRIPT="$SCRIPT_DIR/%s"
-
-if command -v python3 >/dev/null 2>&1; then
-  exec python3 "$PYTHON_SCRIPT"
-fi
-if command -v python >/dev/null 2>&1; then
-  exec python "$PYTHON_SCRIPT"
-fi
-echo "已勾选通知渠道，该脚本需要 Python 运行通知版备份脚本。请安装 python3 后重试。" >&2
-exit 1
-`, helperName)
-}
-
 func powershellPythonWrapper(helperName string) string {
 	return fmt.Sprintf(`$ErrorActionPreference = 'Stop'
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -898,6 +876,9 @@ main().catch((error) => {
 func shellScript(repository repositories.Repository, request Request) string {
 	if restoreMode(request) {
 		return shellRestoreScript(repository, request)
+	}
+	if request.Notify.Enabled {
+		return shellNotifyScript(repository, request)
 	}
 	tags := shellTags(request.Tags)
 	sources := shellQuoteAll(request.SourceDirs)

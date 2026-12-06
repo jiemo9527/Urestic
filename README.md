@@ -129,7 +129,7 @@ printf '%s' 'new-strong-password' | docker compose exec -T urestic urestic reset
 
 默认是备份模式。`python` 和 `js` 会生成备份脚本和 `repo-config.json`。
 
-`sh` 和 `ps1` 在勾选通知渠道时会额外生成 Python helper，并由 wrapper 调用。
+`sh` 勾选通知渠道时仍是单个纯 bash 脚本，通过 `curl` 发送 Telegram、Webhook 和 Email（SMTP，465 端口走 SMTPS，其余端口要求 STARTTLS），只依赖 bash、curl 和 restic，不需要 Python；含 token 的 curl 参数经标准输入传递，不出现在进程列表。`ps1` 在勾选通知渠道时仍会额外生成 Python helper，并由 wrapper 调用。
 
 `cron` 只生成一行 crontab 命令，不生成脚本或配置文件。
 
