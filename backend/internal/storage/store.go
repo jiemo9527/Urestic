@@ -25,15 +25,16 @@ var (
 // fields stay on each repository.
 var (
 	accountFields = map[string][]string{
-		"r2": {"r2_account_id", "r2_s3_api", "r2_access_key_id", "r2_secret_access_key"},
-		"s3": {"s3_endpoint", "s3_region", "s3_access_key_id", "s3_secret_access_key"},
-		"b2": {"b2_account_id", "b2_account_key"},
+		"r2":     {"r2_account_id", "r2_s3_api", "r2_access_key_id", "r2_secret_access_key"},
+		"s3":     {"s3_endpoint", "s3_region", "s3_access_key_id", "s3_secret_access_key"},
+		"b2":     {"b2_account_id", "b2_account_key"},
+		"rclone": {"rclone_remote"},
 	}
 	repositoryFields = map[string][]string{
 		"r2":     {"r2_bucket", "r2_prefix"},
 		"s3":     {"s3_bucket", "s3_prefix"},
 		"b2":     {"b2_bucket", "b2_prefix"},
-		"rclone": {},
+		"rclone": {"rclone_path"},
 	}
 	secretFields = map[string][]string{
 		"r2": {"r2_secret_access_key"},
@@ -42,8 +43,8 @@ var (
 	}
 )
 
-// Supported reports whether a backend uses storage objects (rclone keeps its
-// credentials in rclone.conf instead).
+// Supported reports whether a backend supports storage objects. rclone stores
+// only its remote name here; credentials remain in rclone.conf.
 func Supported(backend string) bool { _, ok := accountFields[backend]; return ok }
 
 func AccountFields(backend string) []string { return append([]string{}, accountFields[backend]...) }

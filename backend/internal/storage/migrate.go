@@ -212,7 +212,7 @@ func fingerprint(backend string, plain map[string]string) string {
 // defaultName labels a migrated storage without revealing secrets: backend
 // plus the non-secret account identifier when there is one.
 func defaultName(backend string, plain map[string]string) string {
-	label := map[string]string{"r2": "Cloudflare R2", "s3": "S3", "b2": "Backblaze B2"}[backend]
+	label := map[string]string{"r2": "Cloudflare R2", "s3": "S3", "b2": "Backblaze B2", "rclone": "rclone"}[backend]
 	hint := ""
 	switch backend {
 	case "r2":
@@ -224,6 +224,8 @@ func defaultName(backend string, plain map[string]string) string {
 		hint = plain["s3_endpoint"]
 	case "b2":
 		hint = plain["b2_account_id"]
+	case "rclone":
+		hint = plain["rclone_remote"]
 	}
 	hint = strings.TrimSpace(hint)
 	if len(hint) > 8 {

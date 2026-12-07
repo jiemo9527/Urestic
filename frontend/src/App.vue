@@ -151,7 +151,8 @@ const storageNameInput = ref<HTMLInputElement | null>(null)
 const storageAccountFields: Record<string, string[]> = {
   r2: ['r2_account_id', 'r2_s3_api', 'r2_access_key_id', 'r2_secret_access_key'],
   s3: ['s3_endpoint', 's3_region', 's3_access_key_id', 's3_secret_access_key'],
-  b2: ['b2_account_id', 'b2_account_key']
+  b2: ['b2_account_id', 'b2_account_key'],
+  rclone: ['rclone_remote']
 }
 const storageSecretFields = ['r2_secret_access_key', 's3_secret_access_key', 'b2_account_key']
 const storageBackends = computed(() => backends.value.filter((item) => item.id in storageAccountFields))
@@ -1015,6 +1016,7 @@ function changeRepositoryBackend(backend: string) {
   repositoryForm.variables = keepRepositoryCredentials.value && editingRepository.value ? editableRepositoryVariables(editingRepository.value) : {}
   repositoryForm.storageId = keepRepositoryCredentials.value && editingRepository.value ? editingRepository.value.storageId || '' : defaultStorageId(backend)
   repositoryForm.password = ''
+  if (backend === 'rclone' && !keepRepositoryCredentials.value) repositoryForm.repoUrl = 'rclone:<remote>:<path>'
 }
 
 async function submitRepository() {
@@ -1765,6 +1767,7 @@ onUnmounted(() => {
         </button>
       </nav>
       <div class="sidebar-bottom">
+        <a class="icon-button" href="https://github.com/jiemo9527/Urestic" target="_blank" rel="noopener noreferrer" :title="t('app.githubRepository')" :aria-label="t('app.githubRepository')"><AppIcon name="github" /></a>
         <button class="icon-button" type="button" :title="themeToggleLabel" :aria-label="themeToggleLabel" @click="toggleTheme"><AppIcon :name="theme === 'dark' ? 'sun' : 'moon'" /></button>
         <button class="icon-button lang" type="button" :title="languageToggleTitle" :aria-label="languageToggleTitle" @click="toggleLanguage">{{ languageToggleLabel }}</button>
         <button class="icon-button" type="button" :title="`${t('app.logout')} · ${authUser?.username || ''}`" :aria-label="t('app.logout')" @click="logout"><AppIcon name="logout" /></button>
@@ -1937,11 +1940,11 @@ onUnmounted(() => {
               </select>
             </div>
             <div v-if="repositoryUsesStorage" class="field-stack"><label for="repository-storage">{{ t('app.storageObject') }}</label>
-              <select id="repository-storage" v-model="repositoryForm.storageId" :required="!editingRepository">
-                <option value="" disabled>{{ repositoryStorageOptions.length ? t('app.selectStorage') : t('app.noStorageForBackend') }}</option>
+              <select id="repository-storage" v-model="repositoryForm.storageId" :required="!editingRepository && repositoryForm.backend !== 'rclone'">
+                <option value="" :disabled="repositoryForm.backend !== 'rclone' || !!editingRepository?.storageId">{{ repositoryForm.backend === 'rclone' ? t('app.rcloneDirectUrl') : repositoryStorageOptions.length ? t('app.selectStorage') : t('app.noStorageForBackend') }}</option>
                 <option v-for="item in repositoryStorageOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
               </select>
-              <p class="hint">{{ t('app.storageObjectHint') }} <button class="link-button" type="button" @click="go('storages')">{{ t('app.manageStorages') }}</button></p>
+              <p class="hint">{{ t(repositoryForm.backend === 'rclone' ? 'app.rcloneRepositoryHint' : 'app.storageObjectHint') }} <button class="link-button" type="button" @click="go('storages')">{{ t('app.manageStorages') }}</button></p>
             </div>
             <label>{{ t('app.repoUrl') }}<input v-model="repositoryForm.repoUrl" required /></label>
             <p v-if="activeBackend" class="hint">{{ t('app.repoUrlExamplePrefix') }}<code>{{ activeBackend.repoExample }}</code>{{ t('app.repoUrlExampleSuffix') }} <code>&lt;r2_s3_api&gt;</code>, <code>&lt;bucket&gt;</code>, <code>&lt;prefix&gt;</code>.</p>
@@ -1990,6 +1993,7 @@ onUnmounted(() => {
                 <option v-for="backend in storageBackends" :key="backend.id" :value="backend.id">{{ backend.name }}</option>
               </select>
             </div>
+            <p v-if="storageForm.backend === 'rclone'" class="hint">{{ t('app.rcloneStorageHint') }}</p>
             <div class="variable-box">
               <label v-for="field in storageAccountFields[storageForm.backend] || []" :key="field">{{ field }}<input v-model="storageForm.variables[field]" :type="storageSecretFields.includes(field) ? 'password' : 'text'" :autocomplete="storageSecretFields.includes(field) ? 'new-password' : 'off'" :placeholder="editingStorage && storageSecretFields.includes(field) ? t('app.keepSecretPlaceholder') : ''" /></label>
             </div>

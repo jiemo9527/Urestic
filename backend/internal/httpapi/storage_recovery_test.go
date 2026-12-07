@@ -93,6 +93,30 @@ func TestRecoveryPackCarriesStorageObjects(t *testing.T) {
 	_ = source
 }
 
+func TestRecoveryPackCarriesRcloneStorage(t *testing.T) {
+	_, router := newRecoveryServer(t)
+	var envelope struct{ Data json.RawMessage }
+	var st storage.Storage
+	json.Unmarshal(serve(t, router, "/storages", `{"name":"drive","backend":"rclone","variables":{"rclone_remote":"my-drive"}}`, 201), &envelope)
+	json.Unmarshal(envelope.Data, &st)
+	serve(t, router, "/repositories", `{"name":"app","backend":"rclone","storageId":"`+st.ID+`","repoUrl":"rclone:<remote>:<path>","password":"p","variables":{"rclone_path":"backups/app"}}`, 201)
+	json.Unmarshal(serve(t, router, "/export", `{"password":"recovery-pack-pass"}`, 200), &envelope)
+	target, targetRouter := newRecoveryServer(t)
+	serve(t, targetRouter, "/import", `{"password":"recovery-pack-pass","pack":`+string(envelope.Data)+`}`, 200)
+	items, err := target.repos.List(context.Background())
+	if err != nil || len(items) != 1 || items[0].StorageID == "" {
+		t.Fatalf("missing restored reference: %+v %v", items, err)
+	}
+	private, err := target.repos.GetPrivate(context.Background(), items[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	url, _, err := target.resticAccess(context.Background(), private)
+	if err != nil || url != "rclone:my-drive:backups/app" {
+		t.Fatalf("restored URL wrong: %q %v", url, err)
+	}
+}
+
 // A pack from the previous version has no storages: repositories carry inline
 // credentials and must be migrated into shared storage objects on import.
 func TestOldRecoveryPackIsMigratedIntoStorages(t *testing.T) {

@@ -337,6 +337,8 @@ func RepositoryURL(repository repositories.Repository, variables map[string]stri
 		"<endpoint>":    trimRightSlash(endpoint),
 		"<bucket>":      strings.TrimSpace(bucket),
 		"<prefix>":      trimSlash(prefix),
+		"<remote>":      strings.TrimSpace(variables["rclone_remote"]),
+		"<path>":        strings.TrimSpace(variables["rclone_path"]),
 	}
 	for placeholder, value := range replacements {
 		if value != "" || placeholder == "<prefix>" {

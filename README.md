@@ -2,6 +2,8 @@
 
 Urestic 是一个 Docker 优先的 restic 辅助 Web 工具，用来管理仓库配置、生成备份脚本、配置通知并查询快照。
 
+登录后可通过侧栏底部的 GitHub 图标，在新标签页打开[项目仓库](https://github.com/jiemo9527/Urestic)。移动端入口位于顶部导航栏右侧。
+
 ## 准备
 
 需要先安装：
@@ -93,7 +95,7 @@ printf '%s' 'new-strong-password' | docker compose exec -T urestic urestic reset
 
 1. 登录 Web UI。
 2. 进入“存储对象”，添加云存储账号凭证（R2 的 account id / access key / secret，B2 的 account id / key，S3 的 endpoint / key）。同一类型可以添加多个，例如不同的 Cloudflare 账号。
-3. 进入“仓库管理”，点击右上角“新建仓库”，在侧边抽屉中选择存储对象，填写 repository URL、restic password 和桶/前缀，不需要再输入云存储密钥。rclone 仓库使用 rclone.conf，不需要存储对象。已创建的仓库可在“卡片 / 列表”两种视图间切换（选择会记住），并可按名称、地址、存储对象搜索或按类型筛选；双击卡片或行直接打开快照。
+3. 进入“仓库管理”，点击右上角“新建仓库”，在侧边抽屉中选择存储对象，填写 repository URL、restic password 和桶/前缀，不需要再输入云存储密钥。rclone 可选择保存 remote 名称的存储对象，再填写 rclone_path；凭据仍在 rclone.conf。也兼容不关联存储对象、直接填写完整 rclone URL。已创建的仓库可在“卡片 / 列表”两种视图间切换（选择会记住），并可按名称、地址、存储对象搜索或按类型筛选；双击卡片或行直接打开快照。
 4. 点击“检测”或“检测全部”确认仓库和凭据可用。
 5. 进入“通知插入”，按需添加 Telegram、Email 或 Webhook。
 6. 进入“脚本管理”，选择仓库、脚本类型、备份源、tag、保留策略和通知渠道。备份源目录必填，每项须为绝对路径（如 `/var/www`、`D:\data`、`\\nas\share`），不接受相对路径、`~`、`..` 路径段或换行等控制字符；前后端都会校验。
@@ -103,7 +105,8 @@ printf '%s' 'new-strong-password' | docker compose exec -T urestic urestic reset
 
 ## 存储对象
 
-- 存储对象保存云存储账号级凭证，仓库只保存桶、前缀、仓库地址和 restic 密码，并引用一个同类型的存储对象。
+- 存储对象支持 R2/B2/S3 云存储账号凭证，以及 rclone remote 名称；仓库保存桶/前缀或 rclone_path、仓库地址和 restic 密码，并引用同类型存储对象。
+- rclone 存储对象只填写 `rclone_remote`（例如 `my-drive`，不带冒号和路径），不保存或展示 rclone 密钥。请先在设置页导入 `rclone.conf`，目标服务器也要配置同名 remote。仓库 URL 使用 `rclone:<remote>:<path>`，`rclone_path` 例如 `backups/app`；查询和生成的各类型脚本都会替换占位符。现有完整 URL 仓库无需迁移，删除存储对象不会删除 rclone.conf 中的 remote。
 - 修改存储对象的凭证（例如轮换 R2 key）会立即作用于所有使用它的仓库，Urestic 的快照查询和占用统计随之使用新凭证；已经部署到各服务器的脚本和配置文件不会自动更新，需要在脚本管理中重新生成并重新部署。
 - 被仓库使用的存储对象不能删除，也不能更改类型；密钥输入框留空会保留原值。
 - 升级到此版本时，已有仓库里的凭证会在启动时自动迁移：凭证相同的仓库合并到同一个存储对象（名称为“类型 + 账号 ID 前 8 位”，可改名），迁移在一个事务内完成，失败则不做任何修改。迁移后仓库表中不再保存账号密钥。

@@ -82,7 +82,8 @@ Agent 是安装在目标服务器上的常驻程序，用来接收中央控制�
 
 ### 存储对象
 
-- 保存 R2/B2/S3 云存储账号凭证，同一类型可多个（如多个 Cloudflare 账号）。
+- 保存 R2/B2/S3 云存储账号凭证或 rclone remote 名称，同一类型可多个（如多个 Cloudflare 账号）。
+- rclone 存储对象只保存 `rclone_remote`，凭据仍由各服务器的 rclone.conf 管理；仓库保存 `rclone_path`，通过 URL 占位符解析。兼容已有不关联存储对象的完整 rclone URL，不自动迁移或删除 remote。
 - 加密保存密钥，API 只返回掩码；被仓库引用时不能删除或改类型。
 - 修改凭证作用于所有引用它的仓库；已部署脚本需重新生成。
 

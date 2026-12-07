@@ -103,7 +103,7 @@ func (s server) storageParams(request storageRequest, existing *storage.Storage)
 		return params, "INVALID_STORAGE_NAME", "存储对象名称不能为空且最多 80 个字符。"
 	}
 	if !storage.Supported(params.Backend) {
-		return params, "INVALID_STORAGE_BACKEND", "存储对象只支持 R2、B2 和 S3。"
+		return params, "INVALID_STORAGE_BACKEND", "存储对象只支持 R2、B2、S3 和 rclone。"
 	}
 	if len(params.Description) > 500 {
 		return params, "INVALID_STORAGE_DESCRIPTION", "描述最多 500 个字符。"
@@ -137,6 +137,9 @@ func (s server) storageParams(request storageRequest, existing *storage.Storage)
 			return params, "INVALID_STORAGE_FIELD", "缺少必填字段：" + field
 		}
 	}
+	if params.Backend == "rclone" && strings.ContainsAny(params.Variables["rclone_remote"], ":/\\<>	") {
+		return params, "INVALID_STORAGE_FIELD", "remote 只填写名称，不包含冒号、路径或占位符。"
+	}
 	return params, "", ""
 }
 
@@ -148,6 +151,8 @@ func requiredStorageFields(backend string) []string {
 		return []string{"s3_endpoint", "s3_access_key_id", "s3_secret_access_key"}
 	case "b2":
 		return []string{"b2_account_id", "b2_account_key"}
+	case "rclone":
+		return []string{"rclone_remote"}
 	}
 	return nil
 }

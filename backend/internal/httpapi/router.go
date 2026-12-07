@@ -559,7 +559,7 @@ func backendTemplateItems() []gin.H {
 		{"id": "r2", "name": "Cloudflare R2", "repoExample": "s3:<r2_s3_api>/<bucket>/<prefix>", "fields": []string{"r2_s3_api", "r2_account_id", "r2_bucket", "r2_prefix", "r2_access_key_id", "r2_secret_access_key"}},
 		{"id": "s3", "name": "S3 Compatible", "repoExample": "s3:<s3_endpoint>/<bucket>/<prefix>", "fields": []string{"s3_endpoint", "s3_region", "s3_bucket", "s3_prefix", "s3_access_key_id", "s3_secret_access_key"}},
 		{"id": "b2", "name": "Backblaze B2", "repoExample": "b2:<bucket>:<prefix>", "fields": []string{"b2_bucket", "b2_prefix", "b2_account_id", "b2_account_key"}},
-		{"id": "rclone", "name": "rclone", "repoExample": "rclone:<remote>:<path>", "fields": []string{}},
+		{"id": "rclone", "name": "rclone", "repoExample": "rclone:<remote>:<path>", "fields": []string{"rclone_path"}},
 	}
 }
 
@@ -1353,6 +1353,25 @@ func (s server) buildRepositoryParams(ctx context.Context, request repositoryReq
 		}
 		params.PasswordCiphertext = password
 	}
+	if backend == "rclone" {
+		for _, value := range []string{request.RepoURL, request.Variables["rclone_path"], request.Variables["rclone_remote"]} {
+			if strings.ContainsAny(value, "\r\n\x00") {
+				return params, "INVALID_REPOSITORY_URL", "rclone 地址和路径不能包含换行或空字符。"
+			}
+		}
+		remote := variables["rclone_remote"]
+		if strings.ContainsAny(remote, ":/\\<>	") {
+			return params, "INVALID_STORAGE_FIELD", "remote 只填写名称，不包含冒号、路径或占位符。"
+		}
+		parts := strings.SplitN(params.RepoURL, ":", 3)
+		if len(parts) != 3 || parts[0] != "rclone" || parts[1] == "" || parts[2] == "" {
+			return params, "INVALID_REPOSITORY_URL", "请填写完整的 rclone:remote:path 仓库地址。"
+		}
+		linked := params.StorageID != "" || remote != "" || (sameBackend && existing.StorageID != "")
+		if (!linked && strings.Contains(params.RepoURL, "<remote>")) || (strings.Contains(parts[2], "<path>") && variables["rclone_path"] == "") {
+			return params, "INVALID_REPOSITORY_URL", "请先选择 rclone 存储对象，或直接填写完整的 remote 和路径。"
+		}
+	}
 	if !storage.Supported(backend) {
 		params.StorageID = ""
 		params.SecretFields = []string{}
@@ -1362,6 +1381,9 @@ func (s server) buildRepositoryParams(ctx context.Context, request repositoryReq
 		if value := variables[field]; value != "" {
 			params.Variables[field] = value
 		}
+	}
+	if backend == "rclone" && params.StorageID == "" && sameBackend {
+		params.StorageID = existing.StorageID
 	}
 	if params.StorageID != "" {
 		if s.storages == nil {
@@ -1373,6 +1395,13 @@ func (s server) buildRepositoryParams(ctx context.Context, request repositoryReq
 		}
 		if item.Backend != backend {
 			return params, "STORAGE_BACKEND_MISMATCH", "所选存储对象类型与仓库类型不一致。"
+		}
+		if backend == "rclone" {
+			parts := strings.SplitN(params.RepoURL, ":", 3)
+			if len(parts) != 3 || parts[0] != "rclone" || (parts[1] != "<remote>" && parts[1] != item.Variables["rclone_remote"]) || (strings.Contains(parts[2], "<path>") && params.Variables["rclone_path"] == "") {
+				return params, "INVALID_REPOSITORY_URL", "请使用 rclone:<remote>:<path> 并填写 rclone_path，或填写与所选 remote 一致的完整 URL。"
+			}
+			params.RepoURL = "rclone:<remote>:" + parts[2]
 		}
 		params.SecretFields = []string{}
 		return params, "", ""
@@ -1405,7 +1434,7 @@ func (s server) buildRepositoryParams(ctx context.Context, request repositoryReq
 			params.SecretFields = []string{}
 			return params, "", ""
 		}
-		if sameBackend {
+		if sameBackend || backend == "rclone" {
 			// Legacy repository saved without any account credentials (e.g.
 			// relying on the host environment): editing other fields keeps it.
 			params.SecretFields = repositorySecretFields(backend)

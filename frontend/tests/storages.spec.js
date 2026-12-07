@@ -15,7 +15,7 @@ test.afterEach(async ({ page }) => {
 const backends = [
   { id: 'r2', name: 'Cloudflare R2', repoExample: 's3:<r2_s3_api>/<bucket>/<prefix>', fields: ['r2_s3_api', 'r2_account_id', 'r2_bucket', 'r2_prefix', 'r2_access_key_id', 'r2_secret_access_key'] },
   { id: 'b2', name: 'Backblaze B2', repoExample: 'b2:<bucket>:<prefix>', fields: ['b2_bucket', 'b2_prefix', 'b2_account_id', 'b2_account_key'] },
-  { id: 'rclone', name: 'rclone', repoExample: 'rclone:<remote>:<path>', fields: [] }
+  { id: 'rclone', name: 'rclone', repoExample: 'rclone:<remote>:<path>', fields: ['rclone_path'] }
 ]
 
 async function setup(page) {
@@ -53,6 +53,30 @@ async function setup(page) {
   })
   return state
 }
+
+test('rclone storage saves a remote and can be selected by a repository', async ({ page }) => {
+  const state = await setup(page)
+  await page.goto('/storages')
+  await page.getByRole('button', { name: '新建存储对象' }).click()
+  await page.getByLabel('后端', { exact: true }).selectOption('rclone')
+  await expect(page.getByText('凭据仍保存在 rclone.conf')).toBeVisible()
+  await page.getByLabel('存储对象名称').fill('drive-main')
+  await page.getByLabel('rclone_remote', { exact: true }).fill('my-drive')
+  await page.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  expect(state.posts.at(-1).body).toMatchObject({ backend: 'rclone', variables: { rclone_remote: 'my-drive' } })
+  await page.goto('/repositories')
+  await page.getByRole('button', { name: '新建仓库' }).click()
+  await page.getByLabel('后端', { exact: true }).selectOption('rclone')
+  await expect(page.getByLabel('存储对象', { exact: true })).toHaveValue('st-2')
+  await expect(page.getByLabel('Repository URL')).toHaveValue('rclone:<remote>:<path>')
+  await page.getByLabel('rclone_path', { exact: true }).fill('backups/app')
+  await page.getByLabel('仓库名称').fill('drive-app')
+  await page.getByLabel('restic 仓库密码').fill('fixture-pass')
+  await page.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  expect(state.posts.at(-1).body).toMatchObject({ storageId: 'st-2', backend: 'rclone', variables: { rclone_path: 'backups/app' } })
+})
 
 test('storage objects hold credentials and repositories only pick one', async ({ page }) => {
   const state = await setup(page)
