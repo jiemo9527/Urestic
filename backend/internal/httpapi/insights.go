@@ -77,14 +77,18 @@ type insightSummary struct {
 	TotalSize       int64               `json:"totalSize"`
 	GeneratedAt     time.Time           `json:"generatedAt"`
 	Cached          bool                `json:"cached"`
+	Refreshing      bool                `json:"refreshing"`
 }
 
-// insightCache keeps the last overview for a few minutes and merges
-// concurrent refreshes so opening several tabs does not fan out restic runs.
+// insightCache serves the last overview immediately (stale-while-revalidate)
+// and refreshes it in the background, so a page reload never waits for restic.
+// Only the very first build (empty cache) or an explicit refresh=1 waits.
 type insightCache struct {
 	mu       sync.Mutex
 	summary  *insightSummary
 	at       time.Time
+	dirty    bool
+	lastErr  error
 	inflight chan struct{}
 	stats    map[string]repositoryStats
 }
@@ -93,22 +97,24 @@ func newInsightCache() *insightCache {
 	return &insightCache{stats: map[string]repositoryStats{}}
 }
 
+// invalidate keeps serving the old overview but forces the next read to
+// trigger a background rebuild.
 func (cache *insightCache) invalidate() {
 	if cache == nil {
 		return
 	}
 	cache.mu.Lock()
-	cache.summary = nil
+	cache.dirty = true
 	cache.mu.Unlock()
 }
 
-// forget drops the overview and one repository's size after it changed.
+// forget marks the overview stale and drops one repository's size after it changed.
 func (cache *insightCache) forget(repositoryID string) {
 	if cache == nil {
 		return
 	}
 	cache.mu.Lock()
-	cache.summary = nil
+	cache.dirty = true
 	delete(cache.stats, repositoryID)
 	cache.mu.Unlock()
 }
@@ -126,55 +132,83 @@ func (cache *insightCache) storeStats(id string, stats repositoryStats) {
 	cache.mu.Unlock()
 }
 
-func (s server) insights(c *gin.Context) {
-	refresh := c.Query("refresh") == "1"
-	cache := s.insight
-	for {
-		cache.mu.Lock()
-		if !refresh && cache.summary != nil && time.Since(cache.at) < insightCacheTTL {
-			summary := *cache.summary
-			cache.mu.Unlock()
-			summary.Cached = true
-			ok(c, summary)
-			return
-		}
-		if wait := cache.inflight; wait != nil {
-			cache.mu.Unlock()
-			select {
-			case <-wait:
-				refresh = false
-				continue
-			case <-c.Request.Context().Done():
-				return
-			}
-		}
-		done := make(chan struct{})
-		cache.inflight = done
-		cache.mu.Unlock()
-
-		// Detach from the request: a browser disconnect must not leave other
-		// waiters without a result.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Minute)
-		summary, err := s.buildInsights(ctx, c)
+// startRefreshLocked launches one background rebuild (or joins the running
+// one). The caller must hold cache.mu. The rebuild is detached from any
+// request so a browser reload never cancels it.
+func (cache *insightCache) startRefreshLocked(build func(context.Context) (insightSummary, error)) chan struct{} {
+	if cache.inflight != nil {
+		return cache.inflight
+	}
+	done := make(chan struct{})
+	cache.inflight = done
+	cache.dirty = false
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		summary, err := build(ctx)
 		cancel()
 		cache.mu.Lock()
 		if err == nil {
 			cache.summary = &summary
 			cache.at = time.Now()
 		}
+		cache.lastErr = err
 		cache.inflight = nil
 		close(done)
 		cache.mu.Unlock()
-		if err != nil {
-			fail(c, http.StatusInternalServerError, "INSIGHTS_FAILED", "分析数据读取失败。")
-			return
+	}()
+	return done
+}
+
+// warm builds the first overview at startup so the first page load is instant.
+func (s server) warmInsights() {
+	s.insight.mu.Lock()
+	s.insight.startRefreshLocked(func(ctx context.Context) (insightSummary, error) { return s.buildInsights(ctx, "") })
+	s.insight.mu.Unlock()
+}
+
+func (s server) insights(c *gin.Context) {
+	refresh := c.Query("refresh") == "1"
+	ip := clientIP(c)
+	build := func(ctx context.Context) (insightSummary, error) { return s.buildInsights(ctx, ip) }
+	if s.insightBuild != nil {
+		build = s.insightBuild
+	}
+	cache := s.insight
+	cache.mu.Lock()
+	if cache.summary != nil && !refresh {
+		if cache.dirty || time.Since(cache.at) >= insightCacheTTL {
+			cache.startRefreshLocked(build)
 		}
+		summary := *cache.summary
+		summary.Cached = true
+		summary.Refreshing = cache.inflight != nil
+		cache.mu.Unlock()
 		ok(c, summary)
 		return
 	}
+	if refresh && cache.inflight == nil {
+		cache.dirty = true
+	}
+	done := cache.startRefreshLocked(build)
+	cache.mu.Unlock()
+	select {
+	case <-done:
+	case <-c.Request.Context().Done():
+		return
+	}
+	cache.mu.Lock()
+	if cache.summary == nil {
+		cache.mu.Unlock()
+		fail(c, http.StatusInternalServerError, "INSIGHTS_FAILED", "分析数据读取失败。")
+		return
+	}
+	summary := *cache.summary
+	summary.Refreshing = cache.inflight != nil
+	cache.mu.Unlock()
+	ok(c, summary)
 }
 
-func (s server) buildInsights(ctx context.Context, c *gin.Context) (insightSummary, error) {
+func (s server) buildInsights(ctx context.Context, ip string) (insightSummary, error) {
 	items, err := s.repos.List(ctx)
 	if err != nil {
 		return insightSummary{}, err
@@ -232,7 +266,7 @@ func (s server) buildInsights(ctx context.Context, c *gin.Context) (insightSumma
 		entry := repositoryInsight{ID: out.repository.ID, Name: out.repository.Name, Backend: out.repository.Backend, StaleHours: threshold,
 			Stats: out.stats, StatsError: out.statsErr}
 		if out.err != nil {
-			s.recordRequest(c, "repository", "query_insights", "failed", "repository_id", out.repository.ID, "repository", out.repository.Name, "code", "SNAPSHOT_QUERY_FAILED")
+			s.audit.RecordFrom(ip, "repository", "query_insights", "failed", "repository_id", out.repository.ID, "repository", out.repository.Name, "code", "SNAPSHOT_QUERY_FAILED")
 			entry.Error = out.err.Error()
 			summary.Failures = append(summary.Failures, gin.H{"repository": out.repository.Name, "error": out.err.Error()})
 			summary.Repositories = append(summary.Repositories, entry)

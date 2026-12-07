@@ -44,6 +44,8 @@ type server struct {
 	scripts   *scripts.Store
 	logins    *loginLimiter
 	insight   *insightCache
+	// insightBuild overrides the overview builder in tests.
+	insightBuild func(context.Context) (insightSummary, error)
 }
 
 type loginRequest struct {
@@ -183,9 +185,13 @@ func NewRouter(cfg config.Config, repoStore *repositories.Store, notificationSto
 	s := server{cfg: cfg, repos: repoStore, notify: notificationStore, settings: settingsStore, secrets: secretManager, auth: authManager, deletions: newSnapshotDeletions(), audit: audit, scripts: scriptStore, logins: newLoginLimiter(), insight: newInsightCache()}
 	s.deletions.audit = audit
 	s.deletions.onChange = s.insight.forget
+	if cfg.WarmInsights {
+		// Delay slightly so startup (migrations, listener) is not competing with restic.
+		time.AfterFunc(3*time.Second, s.warmInsights)
+	}
 	r := gin.New()
 	r.HandleMethodNotAllowed = true
-	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{auditPath}, Formatter: accessLog}), s.auditFailures, gin.CustomRecoveryWithWriter(nil, recoverRequest))
+	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{auditPath}, Formatter: accessLog}), s.auditFailures, gin.CustomRecoveryWithWriter(nil, recoverRequest), staticCacheHeaders())
 	if err := r.SetTrustedProxies(nil); err != nil {
 		panic(err)
 	}
@@ -1331,7 +1337,9 @@ func (s server) querySnapshots(ctx context.Context, repository repositories.Repo
 	}
 	commandCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(commandCtx, "restic", "-r", repoURL, "snapshots", "--json")
+	// Listing is read-only: --no-lock skips the lock create/delete round trips
+	// (noticeable on B2/R2) and still works while a backup holds a lock.
+	cmd := exec.CommandContext(commandCtx, "restic", "-r", repoURL, "--no-lock", "snapshots", "--json")
 	cmd.Env = env
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
@@ -1615,6 +1623,9 @@ func testEmail(settings map[string]string, title string, details string) error {
 
 func resticEnv(cfg config.Config, password string, variables map[string]string) []string {
 	env := append(os.Environ(), "RESTIC_PASSWORD="+password, "RCLONE_CONFIG="+cfg.RcloneConfig, "RCLONE_CACHE_DIR="+cfg.RcloneCacheDir)
+	if cfg.ResticCacheDir != "" {
+		env = append(env, "RESTIC_CACHE_DIR="+cfg.ResticCacheDir)
+	}
 	if variables["r2_access_key_id"] != "" {
 		env = append(env, "AWS_ACCESS_KEY_ID="+variables["r2_access_key_id"])
 	}

@@ -134,7 +134,7 @@ func TestInsightsWithRealRestic(t *testing.T) {
 	if res.Code != 200 || strings.Contains(res.Body.String(), "unknown-id") {
 		t.Fatalf("stale settings: %d %s", res.Code, res.Body.String())
 	}
-	summary = get("")
+	summary = get("?refresh=1")
 	for _, item := range summary.Repositories {
 		if item.ID == second.ID && item.StaleHours != 200 || item.ID == first.ID && item.StaleHours != 24 {
 			t.Fatalf("thresholds not applied: %+v", item)
@@ -148,7 +148,8 @@ func TestInsightsWithRealRestic(t *testing.T) {
 		}
 	}
 
-	// Deleting a snapshot drops the cached overview and that repository's size.
+	// Deleting a snapshot drops that repository's size and marks the overview
+	// stale: the next read answers instantly from cache and rebuilds behind.
 	if !get("").Cached {
 		t.Fatal("expected cached summary before deletion")
 	}
@@ -156,7 +157,73 @@ func TestInsightsWithRealRestic(t *testing.T) {
 	if _, cached := s.insight.cachedStats(first.ID); cached {
 		t.Fatal("deletion must drop the cached size")
 	}
-	if get("").Cached {
-		t.Fatal("deletion must invalidate the overview")
+	stale := get("")
+	if !stale.Cached || !stale.Refreshing {
+		t.Fatalf("deletion must trigger a background rebuild: %+v", stale)
+	}
+	waitInsightRefresh(s.insight)
+	if _, cached := s.insight.cachedStats(first.ID); !cached {
+		t.Fatal("background rebuild must re-measure the repository size")
+	}
+}
+
+func waitInsightRefresh(cache *insightCache) {
+	cache.mu.Lock()
+	wait := cache.inflight
+	cache.mu.Unlock()
+	if wait != nil {
+		<-wait
+	}
+}
+
+// A reload must never wait for restic once an overview exists: stale or
+// invalidated results are served immediately while one rebuild runs behind.
+func TestInsightCacheServesStaleWhileRefreshing(t *testing.T) {
+	cache := newInsightCache()
+	release := make(chan struct{})
+	builds := 0
+	build := func(ctx context.Context) (insightSummary, error) {
+		builds++
+		<-release
+		return insightSummary{SnapshotCount: builds}, nil
+	}
+	cache.mu.Lock()
+	first := cache.startRefreshLocked(build)
+	again := cache.startRefreshLocked(build)
+	cache.mu.Unlock()
+	if first != again {
+		t.Fatal("concurrent refreshes must share one build")
+	}
+	release <- struct{}{}
+	<-first
+	if cache.summary == nil || cache.summary.SnapshotCount != 1 || cache.dirty {
+		t.Fatalf("first build not stored: %+v", cache.summary)
+	}
+
+	cache.forget("repo")
+	s := server{insight: cache}
+	s.insightBuild = build
+	router := gin.New()
+	router.GET("/insights", s.insights)
+	start := time.Now()
+	res := httptest.NewRecorder()
+	router.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/insights", nil))
+	if time.Since(start) > time.Second {
+		t.Fatal("stale overview must be returned without waiting")
+	}
+	var body struct{ Data insightSummary }
+	json.Unmarshal(res.Body.Bytes(), &body)
+	if !body.Data.Cached || !body.Data.Refreshing || body.Data.SnapshotCount != 1 {
+		t.Fatalf("expected cached stale result with refreshing flag: %+v", body.Data)
+	}
+	release <- struct{}{}
+	cache.mu.Lock()
+	wait := cache.inflight
+	cache.mu.Unlock()
+	if wait != nil {
+		<-wait
+	}
+	if cache.summary.SnapshotCount != 2 {
+		t.Fatalf("background rebuild not stored: %+v", cache.summary)
 	}
 }

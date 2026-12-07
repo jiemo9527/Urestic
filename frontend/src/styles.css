@@ -621,3 +621,8 @@ button.danger { color: #ef4444; border-color: #ef444466; }
     transition-duration: 0.001ms !important;
   }
 }
+
+.repo-usage { display: grid; gap: 4px; margin: 8px 0 0; font-size: 0.88rem; }
+.repo-usage div { display: flex; justify-content: space-between; gap: 8px; }
+.repo-usage dt { color: var(--text-muted); }
+.repo-usage dd { margin: 0; font-weight: 700; font-variant-numeric: tabular-nums; text-align: right; }

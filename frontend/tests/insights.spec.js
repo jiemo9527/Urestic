@@ -50,6 +50,10 @@ async function setup(page) {
     else if (path.endsWith('/system/info')) data = { name: 'Urestic fixture', version: '261206.2', mode: 'test', dataDir: '/d', databasePath: '/d/db' }
     else if (path.endsWith('/settings/rclone')) data = { installed: false }
     else if (path.endsWith('/repositories')) data = { items: repositories }
+    else if (path.endsWith('/notifications')) data = { items: [
+      { id: 'tg-1', name: 'ops-telegram', type: 'telegram', config: {} },
+      { id: 'mail-1', name: 'ops-mail', type: 'email', config: {} }
+    ] }
     else if (path.endsWith('/settings/stale-hours')) {
       if (request.method() === 'PUT') { stale = request.postDataJSON(); saved.push(stale) }
       data = stale
@@ -91,4 +95,29 @@ test('per-repository stale threshold is saved and forces a recompute', async ({ 
   const weekly = page.getByRole('row').filter({ hasText: 'weekly-b2' })
   await expect(weekly).toContainText('/ 192h')
   await expect(weekly.locator('.bad')).toHaveCount(0)
+})
+
+test('saved repository cards show stored size and last backup', async ({ page }) => {
+  await setup(page)
+  await page.goto('/repositories')
+  const daily = page.locator('.repo-card').filter({ hasText: 'daily-r2' })
+  await expect(daily.locator('.repo-usage')).toContainText('3.00 GiB · 2.00×')
+  await expect(daily.locator('.repo-usage')).toContainText('10 个快照')
+  const weekly = page.locator('.repo-card').filter({ hasText: 'weekly-b2' })
+  await expect(weekly.locator('.repo-usage')).toContainText('512.00 MiB')
+  await expect(weekly.locator('.repo-usage dd.bad')).toBeVisible()
+  await expect(page.locator('.repo-card').filter({ hasText: 'broken-s3' }).locator('.repo-usage')).toContainText('查询失败')
+})
+
+test('new script preselects Telegram and keeps check optional', async ({ page }) => {
+  await setup(page)
+  await page.goto('/scripts')
+  await expect(page.getByRole('checkbox', { name: 'ops-telegram · telegram' })).toBeChecked()
+  await expect(page.getByRole('checkbox', { name: 'ops-mail · email' })).not.toBeChecked()
+  const check = page.getByRole('checkbox', { name: '备份后执行 restic check（可选）' })
+  await expect(check).not.toBeChecked()
+  await expect(page.getByRole('checkbox', { name: 'check 异常通知' })).toHaveCount(0)
+  await check.check()
+  await expect(page.getByRole('checkbox', { name: 'check 异常通知' })).toBeChecked()
+  await expect(page.getByText('默认不执行')).toBeVisible()
 })

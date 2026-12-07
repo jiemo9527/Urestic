@@ -207,6 +207,7 @@ export interface InsightSummary {
   totalSize: number
   generatedAt: string
   cached: boolean
+  refreshing: boolean
 }
 
 export interface RepositoryStats {

@@ -49,6 +49,7 @@ import {
   type ClientConfigExport,
   type GeneratedFile,
   type InsightSummary,
+  type RepositoryInsight,
   type NotificationChannel,
   type NotificationTemplate,
   type Repository,
@@ -85,6 +86,7 @@ const repositories = ref<Repository[]>([])
 const snapshots = ref<Snapshot[]>([])
 const insights = ref<InsightSummary | null>(null)
 const insightsLoading = ref(false)
+let newFormNotifyApplied = false
 const staleForm = reactive<{ defaultHours: number; repositories: Record<string, number | ''> }>({ defaultHours: 48, repositories: {} })
 const notificationTemplates = ref<NotificationTemplate[]>([])
 const notifications = ref<NotificationChannel[]>([])
@@ -414,6 +416,25 @@ function formatAge(hours: number): string {
   return t('app.ageDays', { count: Math.round(hours / 24) })
 }
 
+function usageText(item: RepositoryInsight): string {
+  if (item.stats) {
+    const ratio = item.stats.compressionRatio ? ` · ${item.stats.compressionRatio.toFixed(2)}×` : ''
+    return `${formatBytes(item.stats.totalSize)}${ratio}`
+  }
+  return item.error || item.statsError ? t('app.queryFailed') : '-'
+}
+
+function lastBackupText(item: RepositoryInsight): string {
+  if (item.error) return t('app.queryFailed')
+  if (!item.lastBackup) return t('app.noSnapshotsYet')
+  return `${formatAge(item.ageHours)} · ${t('app.snapshotCountShort', { count: item.snapshotCount })}`
+}
+
+// New scripts preselect every Telegram channel; saved scripts keep their own choice.
+function defaultNotifyChannelIds(): string[] {
+  return notifications.value.filter((item) => item.type === 'telegram').map((item) => item.id)
+}
+
 function backendClass(backend: string) {
   return `backend-${backend}`
 }
@@ -628,22 +649,39 @@ async function loadData() {
     if (!editingScriptId.value && !editingLegacyFile.value && !builderForm.repositoryId && repositoryItems[0]) {
       builderForm.repositoryId = repositoryItems[0].id
     }
+    // Preselect Telegram once for a fresh form; later reloads keep the user's choice.
+    if (!newFormNotifyApplied && !editingScriptId.value && !editingLegacyFile.value) {
+      newFormNotifyApplied = true
+      if (builderForm.notifyChannelIds.length === 0) builderForm.notifyChannelIds = defaultNotifyChannelIds()
+    }
   } finally {
     loading.value = false
   }
   void refreshInsights()
 }
 
-async function refreshInsights(force = false) {
-  insightsLoading.value = true
+let insightsPollTimer: number | undefined
+
+// The server answers instantly with its last overview and rebuilds in the
+// background; while it reports refreshing, poll quietly for the new result.
+async function refreshInsights(force = false, quiet = false) {
+  if (insightsPollTimer) {
+    window.clearTimeout(insightsPollTimer)
+    insightsPollTimer = undefined
+  }
+  if (!quiet) insightsLoading.value = true
   try {
-    insights.value = await getInsights(force)
+    const result = await getInsights(force)
+    insights.value = result
+    if (result.refreshing && authenticated.value) {
+      insightsPollTimer = window.setTimeout(() => { void refreshInsights(false, true) }, 4000)
+    }
   } catch (error) {
-    if (!errorMessage.value) {
+    if (!quiet && !errorMessage.value) {
       errorMessage.value = error instanceof Error ? error.message : String(error)
     }
   } finally {
-    insightsLoading.value = false
+    if (!quiet) insightsLoading.value = false
   }
 }
 
@@ -959,7 +997,7 @@ function syncLogAutoRefresh() {
 function resetScriptEditor() {
   editingScriptId.value = ''
   editingLegacyFile.value = ''
-  Object.assign(builderForm, defaultBuilderForm, { repositoryId: repositories.value[0]?.id || '' })
+  Object.assign(builderForm, defaultBuilderForm, { repositoryId: repositories.value[0]?.id || '', notifyChannelIds: defaultNotifyChannelIds() })
 }
 
 function applyScriptInput(input: ScriptGenerateInput) {
@@ -1442,6 +1480,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   if (snapshotDeletionTimer) window.clearTimeout(snapshotDeletionTimer)
+  if (insightsPollTimer) window.clearTimeout(insightsPollTimer)
   logRequest?.abort()
   window.removeEventListener('popstate', handlePopState)
   if (logRefreshTimer) {
@@ -1514,7 +1553,7 @@ onUnmounted(() => {
           <article class="metric"><span>{{ staleRepositories.length + staleHosts.length }}</span><p>{{ t('app.staleItems') }}</p></article>
         </div>
         <div class="action-row insight-toolbar">
-          <span class="muted">{{ insights ? t('app.insightsGeneratedAt', { time: formatDate(insights.generatedAt) }) + (insights.cached ? ' · ' + t('app.insightsCached') : '') : '' }}</span>
+          <span class="muted">{{ insights ? t('app.insightsGeneratedAt', { time: formatDate(insights.generatedAt) }) + (insights.refreshing ? ' · ' + t('app.insightsRefreshing') : insights.cached ? ' · ' + t('app.insightsCached') : '') : '' }}</span>
           <button class="ghost" type="button" :disabled="insightsLoading" @click="refreshInsights(true)">{{ insightsLoading ? t('app.refreshing') : t('app.refreshInsights') }}</button>
         </div>
         <article class="card">
@@ -1595,6 +1634,11 @@ onUnmounted(() => {
               <h3>{{ repository.name }}</h3>
               <p class="repo-url">{{ repository.repoUrl }}</p>
               <p :class="['check-line', checkClass(repository)]">{{ checkText(repository) }}</p>
+              <dl v-if="repositoryInsights.get(repository.id)" class="repo-usage">
+                <div><dt>{{ t('app.storedSize') }}</dt><dd>{{ usageText(repositoryInsights.get(repository.id)!) }}</dd></div>
+                <div><dt>{{ t('app.lastBackup') }}</dt><dd :class="{ bad: repositoryInsights.get(repository.id)!.stale && !repositoryInsights.get(repository.id)!.error }">{{ lastBackupText(repositoryInsights.get(repository.id)!) }}</dd></div>
+              </dl>
+              <p v-else-if="insightsLoading" class="repo-usage muted">{{ t('app.usageLoading') }}</p>
               <p v-if="repository.description" class="muted">{{ repository.description }}</p>
               <div class="card-actions"><button class="ghost" type="button" :disabled="pending === `detect-repository-${repository.id}`" @click.stop="detectRepository(repository)">{{ pending === `detect-repository-${repository.id}` ? t('app.checking') : t('app.detect') }}</button><button class="ghost" type="button" @click.stop="openRepositorySnapshots(repository)">{{ t('app.snapshots') }}</button><button class="ghost" type="button" :disabled="pending === 'repository'" @click.stop="editRepository(repository)">{{ t('app.edit') }}</button><button class="ghost" type="button" :disabled="pending === 'repository'" @click.stop="deleteRepository(repository)">{{ t('app.delete') }}</button></div>
             </article>
@@ -1653,10 +1697,7 @@ onUnmounted(() => {
               <label class="checkbox"><input v-model="builderForm.oneFileSystem" type="checkbox" /> {{ t('app.oneFileSystem') }}</label>
               <label class="checkbox"><input v-model="builderForm.useFsSnapshot" type="checkbox" /> Windows VSS</label>
               <label class="checkbox"><input v-model="builderForm.dryRun" type="checkbox" /> {{ t('app.dryRun') }}</label>
-              <label v-if="!builderForm.restoreMode && builderForm.scriptType !== 'cron'" class="checkbox"><input v-model="builderForm.runCheck" type="checkbox" /> {{ t('app.runCheck') }}</label>
             </div>
-            <label v-if="builderForm.runCheck && !builderForm.restoreMode && builderForm.scriptType !== 'cron'">{{ t('app.checkReadDataSubset') }}<input v-model="builderForm.checkReadDataSubset" placeholder="5%" /></label>
-            <p v-if="builderForm.runCheck && !builderForm.restoreMode && builderForm.scriptType !== 'cron'" class="hint">{{ t('app.runCheckHint') }}</p>
           </details>
 
           <details v-if="!builderForm.restoreMode" class="option-panel" open>
@@ -1672,7 +1713,12 @@ onUnmounted(() => {
             <p class="hint">{{ t('app.defaultRetentionHint') }}</p>
             <div class="checkbox-grid">
               <label class="checkbox"><input v-model="builderForm.prune" type="checkbox" /> {{ t('app.pruneAfterForget') }}</label>
+              <label v-if="builderForm.scriptType !== 'cron'" class="checkbox"><input v-model="builderForm.runCheck" type="checkbox" /> {{ t('app.runCheck') }}</label>
             </div>
+            <template v-if="builderForm.runCheck && builderForm.scriptType !== 'cron'">
+              <label>{{ t('app.checkReadDataSubset') }}<input v-model="builderForm.checkReadDataSubset" placeholder="5%" /></label>
+              <p class="hint">{{ t('app.runCheckHint') }}</p>
+            </template>
             <div v-if="builderForm.scriptType !== 'cron'" class="notify-options">
               <div class="section-title"><p class="eyebrow">notify</p><h3>{{ t('app.notificationOptions') }}</h3><p>{{ t('app.notificationOptionsHint') }}</p></div>
               <div class="checkbox-grid">
@@ -1685,7 +1731,7 @@ onUnmounted(() => {
                 <label class="checkbox"><input v-model="builderForm.notifyOnBackupFailed" type="checkbox" /> {{ t('app.backupFailedNotification') }}</label>
                 <label class="checkbox"><input v-model="builderForm.notifyOnPruneFailed" type="checkbox" /> {{ t('app.pruneFailedNotification') }}</label>
                 <label class="checkbox"><input v-model="builderForm.notifyOnPruneSuccess" type="checkbox" /> {{ t('app.pruneSuccessNotification') }}</label>
-                <label class="checkbox"><input v-model="builderForm.notifyOnCheckFailed" type="checkbox" :disabled="!builderForm.runCheck" /> {{ t('app.checkFailedNotification') }}</label>
+                <label v-if="builderForm.runCheck" class="checkbox"><input v-model="builderForm.notifyOnCheckFailed" type="checkbox" /> {{ t('app.checkFailedNotification') }}</label>
                 <label class="checkbox"><input v-model="builderForm.notifyOnUnlock" type="checkbox" /> {{ t('app.unlockNotification') }}</label>
               </div>
             </div>

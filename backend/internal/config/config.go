@@ -19,6 +19,11 @@ type Config struct {
 	RcloneConfig      string
 	RcloneImportPath  string
 	RcloneCacheDir    string
+	// ResticCacheDir persists restic's metadata cache across container
+	// recreation; without it every deploy makes the first queries slow.
+	ResticCacheDir string
+	// WarmInsights builds the dashboard overview in the background at startup.
+	WarmInsights bool
 }
 
 func Load() Config {
@@ -38,6 +43,8 @@ func Load() Config {
 		RcloneConfig:      env("URESTIC_RCLONE_CONFIG", dataDir+"/rclone/rclone.conf"),
 		RcloneImportPath:  env("URESTIC_RCLONE_IMPORT_PATH", "/host-rclone/rclone.conf"),
 		RcloneCacheDir:    env("URESTIC_RCLONE_CACHE_DIR", dataDir+"/rclone/cache"),
+		ResticCacheDir:    env("URESTIC_RESTIC_CACHE_DIR", dataDir+"/restic-cache"),
+		WarmInsights:      envBool("URESTIC_WARM_INSIGHTS", true),
 	}
 }
 
