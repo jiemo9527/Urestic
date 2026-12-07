@@ -92,6 +92,7 @@ const snapshots = ref<Snapshot[]>([])
 const insights = ref<InsightSummary | null>(null)
 const insightsLoading = ref(false)
 let newFormNotifyApplied = false
+const staleLoading = ref(false)
 const staleForm = reactive<{ defaultHours: number; repositories: Record<string, number | ''> }>({ defaultHours: 48, repositories: {} })
 const notificationTemplates = ref<NotificationTemplate[]>([])
 const notifications = ref<NotificationChannel[]>([])
@@ -715,12 +716,17 @@ async function refreshInsights(force = false, quiet = false) {
 }
 
 async function loadStaleSettings() {
+  // Inputs stay disabled until this resolves, so a late response can never
+  // overwrite what the user has already typed.
+  staleLoading.value = true
   try {
     const settings = await getStaleSettings()
     staleForm.defaultHours = settings.defaultHours
     staleForm.repositories = Object.fromEntries(repositories.value.map((item) => [item.id, settings.repositories[item.id] ?? '']))
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    staleLoading.value = false
   }
 }
 
@@ -1975,12 +1981,12 @@ onUnmounted(() => {
 
         <form v-if="activeSettingsSection === 'freshness'" class="card settings-panel" @submit.prevent="submitStaleSettings">
           <div class="section-title"><p class="eyebrow">freshness</p><h2>{{ t('app.settingsFreshness') }}</h2><p>{{ t('app.staleSettingsHint') }}</p></div>
-          <label>{{ t('app.staleDefaultHours') }}<input v-model.number="staleForm.defaultHours" type="number" min="1" max="8784" required /></label>
+          <label>{{ t('app.staleDefaultHours') }}<input v-model.number="staleForm.defaultHours" type="number" min="1" max="8784" required :disabled="staleLoading" /></label>
           <div class="retention-grid">
-            <label v-for="item in repositories" :key="item.id">{{ item.name }}<input v-model.number="staleForm.repositories[item.id]" type="number" min="1" max="8784" :placeholder="t('app.staleUseDefault', { hours: staleForm.defaultHours })" /></label>
+            <label v-for="item in repositories" :key="item.id">{{ item.name }}<input v-model.number="staleForm.repositories[item.id]" type="number" min="1" max="8784" :disabled="staleLoading" :placeholder="t('app.staleUseDefault', { hours: staleForm.defaultHours })" /></label>
           </div>
           <p v-if="repositories.length === 0" class="muted">{{ t('app.noRepositories') }}</p>
-          <div class="action-row settings-actions"><button class="primary" type="submit" :disabled="pending === 'stale-settings'">{{ pending === 'stale-settings' ? t('app.processing') : t('app.save') }}</button></div>
+          <div class="action-row settings-actions"><button class="primary" type="submit" :disabled="pending === 'stale-settings' || staleLoading">{{ pending === 'stale-settings' ? t('app.processing') : t('app.save') }}</button></div>
         </form>
 
         <article v-if="activeSettingsSection === 'rclone'" class="card settings-panel">
