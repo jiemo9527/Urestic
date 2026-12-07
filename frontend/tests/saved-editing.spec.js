@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { routeApi } from './api-fixture.js'
 
 const initialRepo = { id: 'repo-fixture', name: 'fixture', backend: 'r2', repoUrl: 's3:https://example.invalid/fixture', variables: { r2_bucket: 'fixture', r2_secret_access_key: '********' }, secretFields: ['r2_secret_access_key'], description: 'before' }
 const channel = { id: 'channel-fixture', name: '通知示例', type: 'telegram' }
@@ -11,7 +12,7 @@ async function fixture(page) {
   const server = { scripts: [], legacy: [], migrations: [] }
   let nextId = 1
   const filesFor = (params) => [{ name: `fixture-backup.${params.scriptType === 'js' ? 'js' : 'py'}`, language: 'text', content: `main:${params.sourceDirs.join(',')}` }, { name: 'fixture-config.json', language: 'json', content: JSON.stringify({ source_dirs: params.sourceDirs }) }]
-  await page.route('**/api/v1/**', async route => {
+  await routeApi(page, async route => {
     const request = route.request()
     const path = new URL(request.url()).pathname
     let data = { items: [] }
@@ -63,6 +64,7 @@ test('saved repository edits in place with blank protected inputs and a working 
   await expect(form.locator('input[type=password]').first()).toHaveValue('')
   await form.locator('input').first().fill('discard me')
   await form.getByRole('button', { name: '取消编辑' }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
   expect(updates).toHaveLength(0)
   await edit.click()
   await form.locator('input').first().fill('fixture-renamed')
@@ -71,6 +73,28 @@ test('saved repository edits in place with blank protected inputs and a working 
   expect(updates).toHaveLength(1)
   expect(updates[0]).toMatchObject({ name: 'fixture-renamed', password: '', variables: { r2_bucket: 'fixture' } })
   expect(JSON.stringify(updates[0])).not.toContain('********')
+})
+
+test('repositories switch between card and list view, filter, and remember the choice', async ({ page }) => {
+  await fixture(page)
+  await page.goto('/repositories')
+  await expect(page.locator('.repo-card')).toHaveCount(1)
+  await page.getByRole('button', { name: '列表' }).click()
+  await expect(page.locator('.repo-card')).toHaveCount(0)
+  const row = page.getByRole('row').filter({ hasText: 'fixture' })
+  await expect(row).toContainText('s3:https://example.invalid/fixture')
+  await page.getByRole('searchbox', { name: '搜索名称、地址、存储对象…' }).fill('no-such-repo')
+  await expect(row).toHaveCount(0)
+  await expect(page.getByText('没有符合条件的仓库。')).toBeVisible()
+  await page.getByRole('searchbox', { name: '搜索名称、地址、存储对象…' }).fill('')
+  await page.reload()
+  await expect(page.getByRole('button', { name: '列表' })).toHaveAttribute('aria-pressed', 'true')
+  await row.getByRole('button', { name: '修改 fixture' }).click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.getByRole('button', { name: '卡片' }).click()
+  await expect(page.locator('.repo-card')).toHaveCount(1)
 })
 
 test('script generation rejects empty or abnormal source directories before calling the server', async ({ page }) => {

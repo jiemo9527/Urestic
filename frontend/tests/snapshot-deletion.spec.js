@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { routeApi } from './api-fixture.js'
 
 const browserErrors = new WeakMap()
 test.beforeEach(async ({ page }) => {
@@ -19,7 +20,7 @@ async function setup(page, failPrune = false, loseResponse = false) {
   const submissions = []
   let task = null
   let polls = 0
-  await page.route('**/api/v1/**', async route => {
+  await routeApi(page, async route => {
     const request = route.request()
     const path = new URL(request.url()).pathname
     let data = {}

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import AppIcon from './components/AppIcon.vue'
+import SideDrawer from './components/SideDrawer.vue'
 import {
   ApiRequestError,
   changePassword,
@@ -14,26 +16,22 @@ import {
   migrateBrowserScripts,
   saveScript,
   updateScriptFile,
-  getCurrentUser,
+  getBootstrap,
+  type BootstrapData,
   getInsights,
   getStaleSettings,
   saveStaleSettings,
-  listStorages,
   createStorage,
   updateStorage,
   removeStorage,
   type StorageProfile,
   type StaleSettings,
   getRcloneStatus,
-  getSystemInfo,
   importRcloneConfig,
   importConfig,
-  listBackends,
   listAppLogs,
-  listNotificationTemplates,
   listNotifications,
   listRcloneRemotes,
-  listRepositories,
   listSnapshots,
   loginAdmin,
   logoutAdmin,
@@ -68,6 +66,7 @@ import { legacyScriptInput, readLegacyFiles, readSavedScripts, scriptInput, type
 
 type View = 'dashboard' | 'storages' | 'repositories' | 'builder' | 'notifications' | 'settings'
 type Theme = 'dark' | 'light'
+type RepoView = 'card' | 'list'
 type SettingSection = 'system' | 'freshness' | 'rclone' | 'recovery' | 'password' | 'logs'
 type RepositoryCheck = { status: 'valid' | 'invalid' | 'checking'; message: string; count?: number; checkedAt?: string }
 type FileSelection = { scriptId: string; name: string }
@@ -81,6 +80,15 @@ const errorMessage = ref('')
 const feedback = ref('')
 const activeView = ref<View>(routeToView(window.location.pathname))
 const theme = ref<Theme>(localStorage.getItem('urestic.theme') === 'light' ? 'light' : 'dark')
+const repoView = ref<RepoView>(localStorage.getItem('urestic.repoView') === 'list' ? 'list' : 'card')
+const repoQuery = ref('')
+const repoBackendFilter = ref('')
+const repositoryDrawerOpen = ref(false)
+const storageDrawerOpen = ref(false)
+const notificationDrawerOpen = ref(false)
+const scriptsLoading = ref(false)
+// True while a cached first screen is shown and fresh data is still loading.
+const syncing = ref(false)
 
 const authUser = ref<AuthUser | null>(null)
 const systemInfo = ref<SystemInfo | null>(null)
@@ -205,13 +213,13 @@ const notificationForm = reactive({
 })
 const passwordForm = reactive({ currentPassword: '', newPassword: '', confirmPassword: '' })
 
-const menuItems: Array<{ key: View; labelKey: string }> = [
-  { key: 'dashboard', labelKey: 'dashboard' },
-  { key: 'storages', labelKey: 'storages' },
-  { key: 'repositories', labelKey: 'repositories' },
-  { key: 'builder', labelKey: 'builder' },
-  { key: 'notifications', labelKey: 'notifications' },
-  { key: 'settings', labelKey: 'settings' }
+const menuItems: Array<{ key: View; labelKey: string; icon: string }> = [
+  { key: 'dashboard', labelKey: 'dashboard', icon: 'dashboard' },
+  { key: 'repositories', labelKey: 'repositories', icon: 'database' },
+  { key: 'storages', labelKey: 'storages', icon: 'drive' },
+  { key: 'builder', labelKey: 'builder', icon: 'code' },
+  { key: 'notifications', labelKey: 'notifications', icon: 'bell' },
+  { key: 'settings', labelKey: 'settings', icon: 'settings' }
 ]
 const settingsSections: Array<{ key: SettingSection; labelKey: string }> = [
   { key: 'system', labelKey: 'settingsSystem' },
@@ -223,6 +231,17 @@ const settingsSections: Array<{ key: SettingSection; labelKey: string }> = [
 ]
 
 const activeTitle = computed(() => t(`app.${menuItems.find((item) => item.key === activeView.value)?.labelKey || 'dashboard'}`))
+const activeDescription = computed(() => t(`app.pageDesc_${activeView.value}`))
+const repositoryBackendOptions = computed(() => Array.from(new Set(repositories.value.map((item) => item.backend))).sort())
+const filteredRepositories = computed(() => {
+  const terms = repoQuery.value.trim().toLowerCase().split(/\s+/).filter(Boolean)
+  return repositories.value.filter((item) => {
+    if (repoBackendFilter.value && item.backend !== repoBackendFilter.value) return false
+    if (!terms.length) return true
+    const haystack = [item.name, item.backend, item.repoUrl, item.description, storageNames.value.get(item.storageId) || ''].join(' ').toLowerCase()
+    return terms.every((term) => haystack.includes(term))
+  })
+})
 const activeBackend = computed(() => backends.value.find((item) => item.id === repositoryForm.backend))
 const activeNotificationTemplate = computed(() => notificationTemplates.value.find((item) => item.type === notificationForm.type))
 const selectedGeneratedFile = computed(() => {
@@ -349,10 +368,18 @@ function go(view: View) {
   activeView.value = view
   feedback.value = ''
   errorMessage.value = ''
+  repositoryDrawerOpen.value = false
+  storageDrawerOpen.value = false
+  notificationDrawerOpen.value = false
   const path = viewPath(view)
   if (window.location.pathname !== path) {
     window.history.pushState({ view }, '', path)
   }
+}
+
+function setRepoView(value: RepoView) {
+  repoView.value = value
+  localStorage.setItem('urestic.repoView', value)
 }
 
 function applyTheme(value: Theme) {
@@ -615,17 +642,59 @@ function changeSnapshotPage(delta: number) {
   snapshotPage.value = Math.min(snapshotPageCount.value, Math.max(1, snapshotPage.value + delta))
 }
 
-async function initializeAuth() {
+const bootCacheKey = 'urestic.boot'
+
+// The last first-screen payload is kept per tab (no secrets: the API already
+// masks them) so a reload paints immediately while fresh data loads.
+function readBootCache(): BootstrapData | null {
   try {
-    authUser.value = await getCurrentUser()
+    const value = JSON.parse(sessionStorage.getItem(bootCacheKey) || 'null') as BootstrapData | null
+    return value && Array.isArray(value.repositories) ? value : null
+  } catch {
+    return null
+  }
+}
+
+function applyBootstrap(data: BootstrapData) {
+  authUser.value = data.user
+  systemInfo.value = data.system
+  backends.value = data.backends || []
+  notificationTemplates.value = data.notificationTemplates || []
+  repositories.value = data.repositories || []
+  storages.value = data.storages || []
+  notifications.value = data.notifications || []
+  if (data.insights) insights.value = data.insights
+  if (!editingRepository.value && !repositoryForm.storageId) repositoryForm.storageId = defaultStorageId(repositoryForm.backend)
+  if (!editingScriptId.value && !editingLegacyFile.value && !builderForm.repositoryId && repositories.value[0]) {
+    builderForm.repositoryId = repositories.value[0].id
+  }
+}
+
+function clearSession() {
+  sessionStorage.removeItem(bootCacheKey)
+  authenticated.value = false
+  authUser.value = null
+}
+
+async function initializeAuth() {
+  const cached = readBootCache()
+  if (cached) {
+    applyBootstrap(cached)
     authenticated.value = true
+    authChecked.value = true
+    syncing.value = true
+  }
+  try {
     await loadData()
+    authenticated.value = true
   } catch (error) {
     if (error instanceof ApiRequestError && error.status === 401) {
-      authenticated.value = false
+      clearSession()
       return
     }
     throw error
+  } finally {
+    syncing.value = false
   }
 }
 
@@ -648,46 +717,53 @@ async function submitLogin() {
 async function logout() {
   await logoutAdmin()
   resetRepositoryForm()
-  authenticated.value = false
-  authUser.value = null
+  clearSession()
 }
 
+// One request for the first screen; scripts and the overview follow without
+// blocking it, and rclone details load only when their settings tab opens.
 async function loadData() {
   loading.value = true
   try {
-    const [info, rclone, rcloneRemoteItems, backendItems, repositoryItems, notificationTemplateItems, notificationItems, storageItems] = await Promise.all([
-      getSystemInfo(),
-      getRcloneStatus(),
-      listRcloneRemotes(),
-      listBackends(),
-      listRepositories(),
-      listNotificationTemplates(),
-      listNotifications(),
-      listStorages()
-    ])
-    storages.value = storageItems
-    if (!editingRepository.value && !repositoryForm.storageId) repositoryForm.storageId = defaultStorageId(repositoryForm.backend)
-    systemInfo.value = info
-    rcloneStatus.value = rclone
-    rcloneRemotes.value = rcloneRemoteItems
-    backends.value = backendItems
-    repositories.value = repositoryItems
-    notificationTemplates.value = notificationTemplateItems
-    notifications.value = notificationItems
-    await migrateLocalScripts().catch((error) => { errorMessage.value = t('app.browserScriptsMigrationFailed', { message: error instanceof Error ? error.message : String(error) }) })
-    await loadServerScripts().catch((error) => { errorMessage.value = error instanceof Error ? error.message : String(error) })
-    if (!editingScriptId.value && !editingLegacyFile.value && !builderForm.repositoryId && repositoryItems[0]) {
-      builderForm.repositoryId = repositoryItems[0].id
-    }
+    const data = await getBootstrap()
+    applyBootstrap(data)
+    sessionStorage.setItem(bootCacheKey, JSON.stringify(data))
     // Preselect Telegram once for a fresh form; later reloads keep the user's choice.
     if (!newFormNotifyApplied && !editingScriptId.value && !editingLegacyFile.value) {
       newFormNotifyApplied = true
       if (builderForm.notifyChannelIds.length === 0) builderForm.notifyChannelIds = defaultNotifyChannelIds()
     }
+    if (!data.insights) void refreshInsights()
+    else if (data.insights.refreshing) void refreshInsights(false, true)
   } finally {
     loading.value = false
   }
-  void refreshInsights()
+  void loadScripts()
+  if (activeView.value === 'settings' && activeSettingsSection.value === 'rclone') void loadRcloneInfo()
+}
+
+async function loadScripts() {
+  scriptsLoading.value = true
+  try {
+    await migrateLocalScripts().catch((error) => { errorMessage.value = t('app.browserScriptsMigrationFailed', { message: error instanceof Error ? error.message : String(error) }) })
+    await loadServerScripts().catch((error) => { errorMessage.value = error instanceof Error ? error.message : String(error) })
+  } finally {
+    scriptsLoading.value = false
+  }
+}
+
+let rcloneLoaded = false
+async function loadRcloneInfo(force = false) {
+  if (rcloneLoaded && !force) return
+  rcloneLoaded = true
+  try {
+    const [status, remotes] = await Promise.all([getRcloneStatus(), listRcloneRemotes()])
+    rcloneStatus.value = status
+    rcloneRemotes.value = remotes
+  } catch (error) {
+    rcloneLoaded = false
+    errorMessage.value = error instanceof Error ? error.message : String(error)
+  }
 }
 
 let insightsPollTimer: number | undefined
@@ -812,6 +888,7 @@ async function refresh() {
   feedback.value = ''
   try {
     await loadData()
+    if (activeView.value === 'settings' && activeSettingsSection.value === 'rclone') await loadRcloneInfo(true)
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : String(error)
   }
@@ -839,7 +916,19 @@ function editStorage(item: StorageProfile) {
   })
   feedback.value = ''
   errorMessage.value = ''
+  storageDrawerOpen.value = true
   void nextTick(() => storageNameInput.value?.focus())
+}
+
+function openNewStorage() {
+  resetStorageForm()
+  storageDrawerOpen.value = true
+  void nextTick(() => storageNameInput.value?.focus())
+}
+
+function closeStorageDrawer() {
+  storageDrawerOpen.value = false
+  resetStorageForm()
 }
 
 function resetStorageForm() {
@@ -864,6 +953,7 @@ async function submitStorage() {
     storages.value = id ? storages.value.map((item) => item.id === id ? saved : item) : [...storages.value, saved]
     if (!repositoryForm.storageId && saved.backend === repositoryForm.backend) repositoryForm.storageId = saved.id
     resetStorageForm()
+    storageDrawerOpen.value = false
     feedback.value = t('app.storageSaved')
     if (id) void refreshInsights(true)
   } catch (error) {
@@ -900,7 +990,19 @@ function editRepository(item: Repository) {
   })
   feedback.value = ''
   errorMessage.value = ''
+  repositoryDrawerOpen.value = true
   void nextTick(() => repositoryNameInput.value?.focus())
+}
+
+function openNewRepository() {
+  resetRepositoryForm()
+  repositoryDrawerOpen.value = true
+  void nextTick(() => repositoryNameInput.value?.focus())
+}
+
+function closeRepositoryDrawer() {
+  repositoryDrawerOpen.value = false
+  resetRepositoryForm()
 }
 
 function resetRepositoryForm() {
@@ -928,6 +1030,7 @@ async function submitRepository() {
     if (!builderForm.repositoryId && !editingScriptId.value && !editingLegacyFile.value) builderForm.repositoryId = saved.id
     if (id) delete repositoryChecks.value[id]
     resetRepositoryForm()
+    repositoryDrawerOpen.value = false
     feedback.value = t('app.repositorySaved')
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : String(error)
@@ -1052,7 +1155,18 @@ function setSettingsSection(section: SettingSection) {
 
 watch(() => activeSettingsSection.value, (section) => {
   if (section === 'freshness') void loadStaleSettings()
+  if (section === 'rclone' && authenticated.value) void loadRcloneInfo()
 }, { immediate: true })
+
+// Keep the per-tab first-screen cache in step with edits made on this page.
+watch([repositories, storages, notifications, insights], () => {
+  if (!authenticated.value || !systemInfo.value || !authUser.value) return
+  const data: BootstrapData = {
+    user: authUser.value, system: systemInfo.value, backends: backends.value, notificationTemplates: notificationTemplates.value,
+    repositories: repositories.value, storages: storages.value, notifications: notifications.value, insights: insights.value
+  }
+  sessionStorage.setItem(bootCacheKey, JSON.stringify(data))
+})
 
 async function loadLogPage(cursors = logCursors.value, filters = appliedLogFilters) {
   if (logLoading.value) return
@@ -1071,8 +1185,7 @@ async function loadLogPage(cursors = logCursors.value, filters = appliedLogFilte
     if (request.signal.aborted) return
     const message = error instanceof Error ? error.message : String(error)
     if (error instanceof ApiRequestError && error.status === 401) {
-      authenticated.value = false
-      authUser.value = null
+      clearSession()
       errorMessage.value = message
     } else {
       logError.value = message
@@ -1342,12 +1455,23 @@ async function submitNotification() {
       await createNotification(input)
     }
     resetNotificationForm()
+    notificationDrawerOpen.value = false
     notifications.value = await listNotifications()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : String(error)
   } finally {
     pending.value = ''
   }
+}
+
+function openNewNotification() {
+  resetNotificationForm()
+  notificationDrawerOpen.value = true
+}
+
+function closeNotificationDrawer() {
+  notificationDrawerOpen.value = false
+  resetNotificationForm()
 }
 
 function resetNotificationForm() {
@@ -1362,6 +1486,7 @@ function editNotification(item: NotificationChannel) {
   notificationForm.name = item.name
   notificationForm.type = item.type
   notificationForm.settings = { ...item.settings }
+  notificationDrawerOpen.value = true
 }
 
 async function sendTestNotification(item: NotificationChannel) {
@@ -1535,7 +1660,7 @@ async function submitPasswordChange() {
     passwordForm.currentPassword = ''
     passwordForm.newPassword = ''
     passwordForm.confirmPassword = ''
-    authenticated.value = false
+    clearSession()
     feedback.value = t('app.passwordChanged')
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : String(error)
@@ -1548,11 +1673,27 @@ function handlePopState() {
   activeView.value = routeToView(window.location.pathname)
   feedback.value = ''
   errorMessage.value = ''
+  repositoryDrawerOpen.value = false
+  storageDrawerOpen.value = false
+  notificationDrawerOpen.value = false
 }
+
+// Esc closes the snapshot dialog (drawers handle their own Esc).
+function handleGlobalKey(event: KeyboardEvent) {
+  if (event.key === 'Escape' && activeRepositoryModal.value && !repositoryDrawerOpen.value) closeRepositorySnapshots()
+}
+
+// Toasts clear themselves; errors stay until the next action or dismissal.
+let feedbackTimer: ReturnType<typeof window.setTimeout> | undefined
+watch(feedback, (value) => {
+  if (feedbackTimer) window.clearTimeout(feedbackTimer)
+  if (value) feedbackTimer = window.setTimeout(() => { feedback.value = '' }, 5000)
+})
 
 onMounted(async () => {
   applyTheme(theme.value)
   window.addEventListener('popstate', handlePopState)
+  window.addEventListener('keydown', handleGlobalKey)
   if (window.location.pathname === '/' || routeToView(window.location.pathname) === 'dashboard' && window.location.pathname !== '/overview') {
     window.history.replaceState({ view: activeView.value }, '', viewPath(activeView.value))
   }
@@ -1586,6 +1727,8 @@ onUnmounted(() => {
   if (insightsPollTimer) window.clearTimeout(insightsPollTimer)
   logRequest?.abort()
   window.removeEventListener('popstate', handlePopState)
+  window.removeEventListener('keydown', handleGlobalKey)
+  if (feedbackTimer) window.clearTimeout(feedbackTimer)
   if (logRefreshTimer) {
     window.clearInterval(logRefreshTimer)
   }
@@ -1594,333 +1737,397 @@ onUnmounted(() => {
 
 <template>
   <section v-if="!authChecked" class="login-shell">
-    <article class="login-card loading-card">
-      <div class="logo-mark">U</div>
-      <p class="eyebrow">loading</p>
-    </article>
+    <div class="boot-mark" aria-busy="true"><div class="logo-mark">U</div></div>
   </section>
 
   <section v-else-if="!authenticated" class="login-shell">
     <form class="login-card" @submit.prevent="submitLogin">
-      <div class="logo-mark">U</div>
-      <p class="eyebrow">{{ t('app.loginTitle') }}</p>
-      <h1>{{ t('app.title') }}</h1>
-      <p>{{ t('app.loginHint') }}</p>
+      <div class="login-brand"><div class="logo-mark">U</div><div><h1>{{ t('app.title') }}</h1><p class="muted">easy use for restic</p></div></div>
+      <p class="muted">{{ t('app.loginHint') }}</p>
       <label>{{ t('app.username') }}<input v-model="loginForm.username" required autocomplete="username" /></label>
       <label>{{ t('app.password') }}<input v-model="loginForm.password" required type="password" autocomplete="current-password" /></label>
-      <button class="primary" type="submit" :disabled="pending === 'login'">{{ t('app.login') }}</button>
+      <button class="primary block" type="submit" :disabled="pending === 'login'">{{ t('app.login') }}</button>
+      <p v-if="feedback" class="success">{{ feedback }}</p>
       <p v-if="errorMessage" class="error">{{ errorMessage }}</p>
     </form>
   </section>
 
   <div v-else class="app-shell">
     <aside class="sidebar">
-      <div class="brand-block">
-        <button class="logo-mark" type="button" title="Urestic" @click="go('dashboard')">U</button>
-        <span class="version-chip">v{{ systemInfo?.version || '-' }}</span>
-      </div>
-      <nav class="sidebar-nav">
-        <button v-for="item in menuItems" :key="item.key" :class="{ active: activeView === item.key }" type="button" :title="`${t(`app.${item.labelKey}`)} · ${viewPath(item.key)}`" @click="go(item.key)">
+      <button class="brand" type="button" @click="go('dashboard')">
+        <span class="logo-mark">U</span>
+        <span class="brand-text"><b>Urestic</b><small class="version-chip">v{{ systemInfo?.version || '-' }}</small></span>
+      </button>
+      <nav class="sidebar-nav" :aria-label="t('app.mainNav')">
+        <button v-for="item in menuItems" :key="item.key" :class="{ active: activeView === item.key }" :aria-current="activeView === item.key ? 'page' : undefined" type="button" :title="t(`app.${item.labelKey}`)" @click="go(item.key)">
+          <AppIcon :name="item.icon" />
           <span>{{ t(`app.${item.labelKey}`) }}</span>
         </button>
       </nav>
       <div class="sidebar-bottom">
-        <button class="sidebar-user language-toggle" type="button" :title="languageToggleTitle" @click="toggleLanguage">{{ languageToggleLabel }}</button>
-        <button class="sidebar-user logout-button" type="button" :title="`${t('app.logout')} · ${authUser?.username || ''}`" @click="logout">{{ t('app.logout') }}</button>
+        <button class="icon-button" type="button" :title="themeToggleLabel" :aria-label="themeToggleLabel" @click="toggleTheme"><AppIcon :name="theme === 'dark' ? 'sun' : 'moon'" /></button>
+        <button class="icon-button lang" type="button" :title="languageToggleTitle" :aria-label="languageToggleTitle" @click="toggleLanguage">{{ languageToggleLabel }}</button>
+        <button class="icon-button" type="button" :title="`${t('app.logout')} · ${authUser?.username || ''}`" :aria-label="t('app.logout')" @click="logout"><AppIcon name="logout" /></button>
       </div>
     </aside>
 
     <main class="workspace">
-      <header class="topbar">
-        <div>
-          <p class="breadcrumb">Urestic / <span>{{ activeTitle }}</span> <b class="path-chip">{{ viewPath(activeView) }}</b></p>
+      <header class="page-head">
+        <div class="page-title">
           <h1>{{ activeTitle }}</h1>
+          <p>{{ activeDescription }}</p>
         </div>
-        <div class="topbar-actions">
-          <button class="ghost theme-toggle" type="button" @click="toggleTheme">{{ themeToggleLabel }}</button>
-          <button class="ghost" type="button" :disabled="loading" @click="refresh">{{ t('app.refresh') }}</button>
+        <div class="page-actions">
+          <span v-if="syncing || loading" class="sync-chip" role="status"><span class="spinner"></span>{{ t('app.syncing') }}</span>
+          <button class="ghost" type="button" :disabled="loading" @click="refresh"><AppIcon name="refresh" />{{ t('app.refresh') }}</button>
+          <button v-if="activeView === 'repositories'" class="primary" type="button" @click="openNewRepository"><AppIcon name="plus" />{{ t('app.newRepository') }}</button>
+          <button v-if="activeView === 'storages'" class="primary" type="button" @click="openNewStorage"><AppIcon name="plus" />{{ t('app.newStorage') }}</button>
+          <button v-if="activeView === 'notifications'" class="primary" type="button" @click="openNewNotification"><AppIcon name="plus" />{{ t('app.createNotification') }}</button>
         </div>
       </header>
 
       <div v-if="feedback || errorMessage" class="message-stack">
-        <p v-if="feedback" class="success">{{ feedback }}</p>
-        <p v-if="errorMessage" class="error">{{ errorMessage }}</p>
+        <p v-if="feedback" class="success"><AppIcon name="check" /><span>{{ feedback }}</span></p>
+        <p v-if="errorMessage" class="error"><AppIcon name="alert" /><span>{{ errorMessage }}</span><button class="icon-button small" type="button" :aria-label="t('app.close')" @click="errorMessage = ''"><AppIcon name="x" /></button></p>
       </div>
 
-      <section v-if="activeView === 'dashboard'" class="dashboard-page">
+      <!-- Overview -->
+      <section v-if="activeView === 'dashboard'" class="page dashboard-page">
         <div class="metric-grid">
-          <article class="metric"><span>{{ repositories.length }}</span><p>{{ t('app.repositoryConfigs') }}</p></article>
-          <article class="metric"><span>{{ insights?.snapshotCount || 0 }}</span><p>{{ t('app.snapshotRecords') }}</p></article>
-          <article class="metric"><span>{{ formatBytes(insights?.totalSize) }}</span><p>{{ t('app.totalStorage') }}</p></article>
-          <article class="metric"><span>{{ insights?.failures.length || 0 }}</span><p>{{ t('app.queryFailures') }}</p></article>
-          <article class="metric"><span>{{ staleRepositories.length + staleHosts.length }}</span><p>{{ t('app.staleItems') }}</p></article>
+          <button class="metric" type="button" @click="go('repositories')"><span class="metric-icon"><AppIcon name="database" /></span><span class="metric-value">{{ repositories.length }}</span><p>{{ t('app.repositoryConfigs') }}</p></button>
+          <article class="metric"><span class="metric-icon"><AppIcon name="layers" /></span><span class="metric-value">{{ insights?.snapshotCount ?? '–' }}</span><p>{{ t('app.snapshotRecords') }}</p></article>
+          <article class="metric"><span class="metric-icon"><AppIcon name="drive" /></span><span class="metric-value">{{ insights ? formatBytes(insights.totalSize) : '–' }}</span><p>{{ t('app.totalStorage') }}</p></article>
+          <article :class="['metric', { danger: (insights?.failures.length || 0) > 0 }]"><span class="metric-icon"><AppIcon name="alert" /></span><span class="metric-value">{{ insights?.failures.length ?? '–' }}</span><p>{{ t('app.queryFailures') }}</p></article>
+          <article :class="['metric', { warn: staleRepositories.length + staleHosts.length > 0 }]"><span class="metric-icon"><AppIcon name="clock" /></span><span class="metric-value">{{ insights ? staleRepositories.length + staleHosts.length : '–' }}</span><p>{{ t('app.staleItems') }}</p></article>
         </div>
-        <div class="action-row insight-toolbar">
-          <span class="muted">{{ insights ? t('app.insightsGeneratedAt', { time: formatDate(insights.generatedAt) }) + (insights.refreshing ? ' · ' + t('app.insightsRefreshing') : insights.cached ? ' · ' + t('app.insightsCached') : '') : '' }}</span>
-          <button class="ghost" type="button" :disabled="insightsLoading" @click="refreshInsights(true)">{{ insightsLoading ? t('app.refreshing') : t('app.refreshInsights') }}</button>
-        </div>
-        <article class="card">
-          <h3>{{ t('app.repositoryUsage') }}</h3>
+
+        <article class="panel">
+          <header class="panel-head">
+            <div><h2>{{ t('app.repositoryUsage') }}</h2><p class="muted">{{ insights ? t('app.insightsGeneratedAt', { time: formatDate(insights.generatedAt) }) + (insights.refreshing ? ' · ' + t('app.insightsRefreshing') : insights.cached ? ' · ' + t('app.insightsCached') : '') : (insightsLoading ? t('app.refreshing') : '') }}</p></div>
+            <button class="ghost" type="button" :disabled="insightsLoading" @click="refreshInsights(true)"><AppIcon name="refresh" />{{ insightsLoading ? t('app.refreshing') : t('app.refreshInsights') }}</button>
+          </header>
           <div class="table-wrap">
-            <table class="usage-table">
-              <thead><tr><th>{{ t('app.repositoryName') }}</th><th>{{ t('app.backend') }}</th><th>{{ t('app.snapshotRecords') }}</th><th>{{ t('app.lastBackup') }}</th><th>{{ t('app.storedSize') }}</th><th>{{ t('app.rawSize') }}</th><th>{{ t('app.compressionRatio') }}</th></tr></thead>
+            <table class="data-table usage-table">
+              <thead><tr><th>{{ t('app.repositoryName') }}</th><th>{{ t('app.backend') }}</th><th class="num">{{ t('app.snapshotRecords') }}</th><th>{{ t('app.lastBackup') }}</th><th class="num">{{ t('app.storedSize') }}</th><th class="num">{{ t('app.rawSize') }}</th><th class="num">{{ t('app.compressionRatio') }}</th></tr></thead>
               <tbody>
                 <tr v-for="item in insights?.repositories || []" :key="item.id">
-                  <td>{{ item.name }}</td>
+                  <td class="strong">{{ item.name }}</td>
                   <td><b :class="['backend-badge', backendClass(item.backend)]">{{ item.backend }}</b></td>
-                  <td>{{ item.error ? '-' : item.snapshotCount }}</td>
+                  <td class="num">{{ item.error ? '-' : item.snapshotCount }}</td>
                   <td>
                     <b v-if="item.error" class="bad">{{ t('app.queryFailed') }}</b>
                     <b v-else-if="!item.lastBackup" class="bad">{{ t('app.noSnapshotsYet') }}</b>
                     <span v-else :class="{ bad: item.stale }">{{ formatAge(item.ageHours) }} <small class="muted">/ {{ item.staleHours }}h</small></span>
                   </td>
-                  <td>{{ item.stats ? formatBytes(item.stats.totalSize) : (item.statsError ? t('app.queryFailed') : '-') }}</td>
-                  <td>{{ item.stats ? formatBytes(item.stats.uncompressedSize) : '-' }}</td>
-                  <td>{{ item.stats && item.stats.compressionRatio ? item.stats.compressionRatio.toFixed(2) + '×' : '-' }}</td>
+                  <td class="num">{{ item.stats ? formatBytes(item.stats.totalSize) : (item.statsError ? t('app.queryFailed') : '-') }}</td>
+                  <td class="num">{{ item.stats ? formatBytes(item.stats.uncompressedSize) : '-' }}</td>
+                  <td class="num">{{ item.stats && item.stats.compressionRatio ? item.stats.compressionRatio.toFixed(2) + '×' : '-' }}</td>
                 </tr>
               </tbody>
             </table>
           </div>
-          <p v-if="!insights && insightsLoading" class="muted">{{ t('app.refreshing') }}</p>
-          <p v-else-if="repositories.length === 0" class="muted">{{ t('app.noRepositories') }}</p>
+          <div v-if="!insights && insightsLoading" class="skeleton-rows" aria-hidden="true"><span></span><span></span><span></span></div>
+          <p v-else-if="repositories.length === 0" class="empty-state">{{ t('app.noRepositories') }}</p>
           <p class="hint">{{ t('app.repositoryUsageHint') }}</p>
         </article>
+
         <div class="panel-grid">
-          <article class="card">
-            <h3>{{ t('app.needsAttention') }}</h3>
-            <div v-for="item in staleRepositories" :key="item.id" class="mini-row"><span>{{ t('app.repositoryLabel') }} · {{ item.name }}</span><b class="bad">{{ item.lastBackup ? formatAge(item.ageHours) : t('app.noSnapshotsYet') }}</b></div>
-            <div v-for="item in staleHosts.slice(0, 8)" :key="item.name" class="mini-row"><span>{{ t('app.hostLabel') }} · {{ item.name }}</span><b class="bad">{{ formatAge(item.ageHours) }}</b></div>
-            <div v-for="item in insights?.failures || []" :key="item.repository" class="mini-row"><span>{{ item.repository }}</span><b class="bad">{{ t('app.queryFailed') }}</b></div>
-            <p v-if="staleRepositories.length === 0 && staleHosts.length === 0 && (insights?.failures.length || 0) === 0" class="muted">{{ t('app.noAttentionNeeded') }}</p>
+          <article class="panel">
+            <header class="panel-head"><h2>{{ t('app.needsAttention') }}</h2></header>
+            <div class="mini-list">
+              <div v-for="item in staleRepositories" :key="item.id" class="mini-row"><span>{{ t('app.repositoryLabel') }} · {{ item.name }}</span><b class="bad">{{ item.lastBackup ? formatAge(item.ageHours) : t('app.noSnapshotsYet') }}</b></div>
+              <div v-for="item in staleHosts.slice(0, 8)" :key="item.name" class="mini-row"><span>{{ t('app.hostLabel') }} · {{ item.name }}</span><b class="bad">{{ formatAge(item.ageHours) }}</b></div>
+              <div v-for="item in insights?.failures || []" :key="item.repository" class="mini-row"><span>{{ item.repository }}</span><b class="bad">{{ t('app.queryFailed') }}</b></div>
+            </div>
+            <p v-if="staleRepositories.length === 0 && staleHosts.length === 0 && (insights?.failures.length || 0) === 0" class="ok-state"><AppIcon name="check" />{{ t('app.noAttentionNeeded') }}</p>
           </article>
-          <article class="card">
-            <h3>{{ t('app.tagFreshness') }}</h3>
-            <div v-for="item in (insights?.tags || []).slice(0, 8)" :key="item.name" class="mini-row"><span>{{ item.name }}</span><b :class="{ bad: item.stale }">{{ formatAge(item.ageHours) }}</b></div>
+          <article class="panel">
+            <header class="panel-head"><h2>{{ t('app.tagFreshness') }}</h2></header>
+            <div class="mini-list">
+              <div v-for="item in (insights?.tags || []).slice(0, 8)" :key="item.name" class="mini-row"><span>{{ item.name }}</span><b :class="{ bad: item.stale }">{{ formatAge(item.ageHours) }}</b></div>
+            </div>
             <p v-if="(insights?.tags.length || 0) === 0" class="muted">{{ t('app.noTags') }}</p>
           </article>
         </div>
       </section>
 
-      <section v-if="activeView === 'storages'" class="repositories-page">
-        <form class="card repository-form" aria-labelledby="storage-form-title" @submit.prevent="submitStorage">
-          <div class="section-title"><p class="eyebrow">storage</p><h2 id="storage-form-title">{{ editingStorage ? t('app.editStorage') : t('app.newStorage') }}</h2><p>{{ t('app.storageFormHint') }}</p></div>
-          <label>{{ t('app.storageName') }}<input ref="storageNameInput" v-model="storageForm.name" required maxlength="80" placeholder="cloudflare-main" /></label>
-          <div class="field-stack"><label for="storage-backend">{{ t('app.backend') }}</label>
-            <select id="storage-backend" :value="storageForm.backend" :disabled="pending === 'storage' || (editingStorage?.repositoryCount || 0) > 0" @change="changeStorageBackend(($event.target as HTMLSelectElement).value)">
-              <option v-for="backend in storageBackends" :key="backend.id" :value="backend.id">{{ backend.name }}</option>
+      <!-- Repositories -->
+      <section v-if="activeView === 'repositories'" class="page">
+        <div class="toolbar">
+          <label class="search-field"><AppIcon name="search" /><input v-model="repoQuery" type="search" :placeholder="t('app.searchRepositories')" :aria-label="t('app.searchRepositories')" /></label>
+          <div class="field-inline">
+            <label for="repo-backend-filter" class="sr-only">{{ t('app.backendFilter') }}</label>
+            <select id="repo-backend-filter" v-model="repoBackendFilter">
+              <option value="">{{ t('app.allBackends') }}</option>
+              <option v-for="backend in repositoryBackendOptions" :key="backend" :value="backend">{{ backend.toUpperCase() }}</option>
             </select>
           </div>
-          <div class="variable-box">
-            <label v-for="field in storageAccountFields[storageForm.backend] || []" :key="field">{{ field }}<input v-model="storageForm.variables[field]" :type="storageSecretFields.includes(field) ? 'password' : 'text'" :autocomplete="storageSecretFields.includes(field) ? 'new-password' : 'off'" :placeholder="editingStorage && storageSecretFields.includes(field) ? t('app.keepSecretPlaceholder') : ''" /></label>
+          <span class="toolbar-count">{{ t('app.repositoryCount', { shown: filteredRepositories.length, total: repositories.length }) }}</span>
+          <div class="toolbar-spacer"></div>
+          <button class="ghost" type="button" :disabled="pending === 'detect-all' || repositories.length === 0" @click="detectAllRepositories"><AppIcon name="activity" />{{ pending === 'detect-all' ? t('app.checking') : t('app.checkAll') }}</button>
+          <div class="segmented" role="group" :aria-label="t('app.viewMode')">
+            <button type="button" :aria-pressed="repoView === 'card'" :title="t('app.cardView')" @click="setRepoView('card')"><AppIcon name="grid" /><span>{{ t('app.cardView') }}</span></button>
+            <button type="button" :aria-pressed="repoView === 'list'" :title="t('app.listView')" @click="setRepoView('list')"><AppIcon name="list" /><span>{{ t('app.listView') }}</span></button>
           </div>
-          <p v-if="editingStorage" class="hint">{{ t('app.storageEditHint') }}</p>
-          <label>{{ t('app.description') }}<textarea v-model="storageForm.description" rows="2" maxlength="500"></textarea></label>
-          <div class="action-row">
-            <button class="primary" type="submit" :disabled="pending === 'storage'">{{ editingStorage ? t('app.saveChanges') : t('app.save') }}</button>
-            <button v-if="editingStorage" class="ghost" type="button" :disabled="pending === 'storage'" @click="resetStorageForm">{{ t('app.cancelEdit') }}</button>
+        </div>
+
+        <div v-if="repoView === 'card'" class="repo-grid">
+          <article v-for="repository in filteredRepositories" :key="repository.id" class="repo-card" @dblclick="openRepositorySnapshots(repository)">
+            <div class="card-head">
+              <span :class="['backend-badge', backendClass(repository.backend)]">{{ repository.backend }}</span>
+              <span :class="['status-dot', checkClass(repository)]" :title="checkText(repository)"></span>
+            </div>
+            <h3>{{ repository.name }}</h3>
+            <p class="repo-url" :title="repository.repoUrl">{{ repository.repoUrl }}</p>
+            <p v-if="repository.storageId" class="muted repo-storage">{{ t('app.storageObject') }} · {{ storageNames.get(repository.storageId) || '-' }}</p>
+            <dl v-if="repositoryInsights.get(repository.id)" class="repo-usage">
+              <div><dt>{{ t('app.storedSize') }}</dt><dd>{{ usageText(repositoryInsights.get(repository.id)!) }}</dd></div>
+              <div><dt>{{ t('app.lastBackup') }}</dt><dd :class="{ bad: repositoryInsights.get(repository.id)!.stale && !repositoryInsights.get(repository.id)!.error }">{{ lastBackupText(repositoryInsights.get(repository.id)!) }}</dd></div>
+            </dl>
+            <p v-else-if="insightsLoading" class="repo-usage muted">{{ t('app.usageLoading') }}</p>
+            <p v-if="repositoryChecks[repository.id]" :class="['check-line', checkClass(repository)]">{{ checkText(repository) }}</p>
+            <p v-if="repository.description" class="muted small-text">{{ repository.description }}</p>
+            <div class="card-actions">
+              <button class="primary small" type="button" @click.stop="openRepositorySnapshots(repository)"><AppIcon name="history" />{{ t('app.snapshots') }}</button>
+              <button class="ghost small" type="button" :disabled="pending === `detect-repository-${repository.id}`" @click.stop="detectRepository(repository)">{{ pending === `detect-repository-${repository.id}` ? t('app.checking') : t('app.detect') }}</button>
+              <button class="ghost small" type="button" :disabled="pending === 'repository'" @click.stop="editRepository(repository)">{{ t('app.edit') }}</button>
+              <button class="ghost small danger" type="button" :disabled="pending === 'repository'" @click.stop="deleteRepository(repository)">{{ t('app.delete') }}</button>
+            </div>
+          </article>
+        </div>
+
+        <div v-else class="panel flush">
+          <div class="table-wrap">
+            <table class="data-table repo-table">
+              <thead><tr><th>{{ t('app.repositoryName') }}</th><th>{{ t('app.backend') }}</th><th>{{ t('app.storageObject') }}</th><th class="num">{{ t('app.storedSize') }}</th><th>{{ t('app.lastBackup') }}</th><th>{{ t('app.status') }}</th><th class="actions-col"><span class="sr-only">{{ t('app.actions') }}</span></th></tr></thead>
+              <tbody>
+                <tr v-for="repository in filteredRepositories" :key="repository.id" class="repo-row" @dblclick="openRepositorySnapshots(repository)">
+                  <td><div class="cell-title">{{ repository.name }}</div><div class="cell-sub" :title="repository.repoUrl">{{ repository.repoUrl }}</div></td>
+                  <td><span :class="['backend-badge', backendClass(repository.backend)]">{{ repository.backend }}</span></td>
+                  <td>{{ repository.storageId ? storageNames.get(repository.storageId) || '-' : '-' }}</td>
+                  <td class="num">{{ repositoryInsights.get(repository.id) ? usageText(repositoryInsights.get(repository.id)!) : (insightsLoading ? '…' : '-') }}</td>
+                  <td :class="{ bad: repositoryInsights.get(repository.id)?.stale && !repositoryInsights.get(repository.id)?.error }">{{ repositoryInsights.get(repository.id) ? lastBackupText(repositoryInsights.get(repository.id)!) : '-' }}</td>
+                  <td><span class="status-cell"><span :class="['status-dot', checkClass(repository)]"></span>{{ checkText(repository) }}</span></td>
+                  <td class="actions-col">
+                    <div class="row-actions">
+                      <button class="icon-button" type="button" :title="t('app.snapshots')" :aria-label="`${t('app.snapshots')} ${repository.name}`" @click.stop="openRepositorySnapshots(repository)"><AppIcon name="history" /></button>
+                      <button class="icon-button" type="button" :title="t('app.detect')" :aria-label="`${t('app.detect')} ${repository.name}`" :disabled="pending === `detect-repository-${repository.id}`" @click.stop="detectRepository(repository)"><AppIcon name="activity" /></button>
+                      <button class="icon-button" type="button" :title="t('app.edit')" :aria-label="`${t('app.edit')} ${repository.name}`" :disabled="pending === 'repository'" @click.stop="editRepository(repository)"><AppIcon name="pencil" /></button>
+                      <button class="icon-button danger" type="button" :title="t('app.delete')" :aria-label="`${t('app.delete')} ${repository.name}`" :disabled="pending === 'repository'" @click.stop="deleteRepository(repository)"><AppIcon name="trash" /></button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           </div>
-        </form>
-        <section class="repo-list">
-          <div class="section-toolbar"><div><p class="eyebrow">saved</p><h2>{{ t('app.savedStorages') }}</h2><p class="hint">{{ t('app.savedStoragesHint') }}</p></div></div>
-          <div class="repo-grid">
-            <article v-for="item in storages" :key="item.id" class="repo-card">
-              <div class="card-head"><span :class="['backend-badge', backendClass(item.backend)]">{{ item.backend }}</span></div>
-              <h3>{{ item.name }}</h3>
-              <dl class="repo-usage">
-                <div v-for="(value, key) in item.variables" :key="key"><dt>{{ key }}</dt><dd>{{ value }}</dd></div>
-                <div><dt>{{ t('app.usedByRepositories') }}</dt><dd>{{ item.repositoryCount }}</dd></div>
-              </dl>
-              <p v-if="item.description" class="muted">{{ item.description }}</p>
-              <div class="card-actions">
-                <button class="ghost" type="button" :disabled="pending === 'storage'" @click="editStorage(item)">{{ t('app.edit') }}</button>
-                <button class="ghost" type="button" :disabled="pending === 'storage' || item.repositoryCount > 0" :title="item.repositoryCount > 0 ? t('app.storageInUse', { count: item.repositoryCount }) : ''" @click="deleteStorage(item)">{{ t('app.delete') }}</button>
-              </div>
-            </article>
-            <p v-if="storages.length === 0" class="empty-state">{{ t('app.noStorages') }}</p>
-          </div>
-        </section>
+        </div>
+        <div v-if="repositories.length === 0" class="empty-state">
+          <AppIcon name="database" /><p>{{ t('app.noRepositories') }}</p>
+          <button class="primary" type="button" @click="openNewRepository"><AppIcon name="plus" />{{ t('app.newRepository') }}</button>
+        </div>
+        <p v-else-if="filteredRepositories.length === 0" class="empty-state">{{ t('app.noMatchingRepositories') }}</p>
+        <p v-else class="hint">{{ t('app.repositorySnapshotHint') }}</p>
+
+        <SideDrawer :open="repositoryDrawerOpen" :title="editingRepository ? t('app.editRepository') : t('app.newRepository')" :subtitle="t('app.repositoryFormHint')" :close-label="t('app.close')" @close="closeRepositoryDrawer">
+          <form class="form-stack repository-form" :aria-label="editingRepository ? t('app.editRepository') : t('app.newRepository')" @submit.prevent="submitRepository">
+            <label>{{ t('app.repositoryName') }}<input ref="repositoryNameInput" v-model="repositoryForm.name" required placeholder="joplin-r2" /></label>
+            <div class="field-stack"><label for="repository-backend">{{ t('app.backend') }}</label>
+              <select id="repository-backend" :value="repositoryForm.backend" :disabled="pending === 'repository'" @change="changeRepositoryBackend(($event.target as HTMLSelectElement).value)">
+                <option v-for="backend in backends" :key="backend.id" :value="backend.id">{{ backend.name }}</option>
+              </select>
+            </div>
+            <div v-if="repositoryUsesStorage" class="field-stack"><label for="repository-storage">{{ t('app.storageObject') }}</label>
+              <select id="repository-storage" v-model="repositoryForm.storageId" :required="!editingRepository">
+                <option value="" disabled>{{ repositoryStorageOptions.length ? t('app.selectStorage') : t('app.noStorageForBackend') }}</option>
+                <option v-for="item in repositoryStorageOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
+              </select>
+              <p class="hint">{{ t('app.storageObjectHint') }} <button class="link-button" type="button" @click="go('storages')">{{ t('app.manageStorages') }}</button></p>
+            </div>
+            <label>{{ t('app.repoUrl') }}<input v-model="repositoryForm.repoUrl" required /></label>
+            <p v-if="activeBackend" class="hint">{{ t('app.repoUrlExamplePrefix') }}<code>{{ activeBackend.repoExample }}</code>{{ t('app.repoUrlExampleSuffix') }} <code>&lt;r2_s3_api&gt;</code>, <code>&lt;bucket&gt;</code>, <code>&lt;prefix&gt;</code>.</p>
+            <label>{{ t('app.resticPassword') }}<input v-model="repositoryForm.password" :required="!keepRepositoryCredentials" type="password" autocomplete="new-password" /></label>
+            <p v-if="editingRepository" class="hint">{{ t(keepRepositoryCredentials ? 'app.keepRepositoryCredentials' : 'app.changeRepositoryBackendHint') }}</p>
+            <div v-if="repositoryFieldsForForm.length" class="variable-box">
+              <label v-for="field in repositoryFieldsForForm" :key="field">{{ field }}<input v-model="repositoryForm.variables[field]" type="text" /></label>
+            </div>
+            <label>{{ t('app.description') }}<textarea v-model="repositoryForm.description" rows="3"></textarea></label>
+            <div class="drawer-actions">
+              <button class="ghost" type="button" :disabled="pending === 'repository'" @click="closeRepositoryDrawer">{{ t('app.cancelEdit') }}</button>
+              <button class="primary" type="submit" :disabled="pending === 'repository'">{{ editingRepository ? t('app.saveChanges') : t('app.save') }}</button>
+            </div>
+          </form>
+        </SideDrawer>
       </section>
 
-      <section v-if="activeView === 'repositories'" class="repositories-page">
-        <form class="card repository-form" aria-labelledby="repository-form-title" @submit.prevent="submitRepository">
-          <div class="section-title"><p class="eyebrow">backend</p><h2 id="repository-form-title">{{ editingRepository ? t('app.editRepository') : t('app.newRepository') }}</h2></div>
-          <label>{{ t('app.repositoryName') }}<input ref="repositoryNameInput" v-model="repositoryForm.name" required placeholder="joplin-r2" /></label>
-          <div class="field-stack"><label for="repository-backend">{{ t('app.backend') }}</label>
-            <select id="repository-backend" :value="repositoryForm.backend" :disabled="pending === 'repository'" @change="changeRepositoryBackend(($event.target as HTMLSelectElement).value)">
-              <option v-for="backend in backends" :key="backend.id" :value="backend.id">{{ backend.name }}</option>
-            </select>
-          </div>
-          <div v-if="repositoryUsesStorage" class="field-stack"><label for="repository-storage">{{ t('app.storageObject') }}</label>
-            <select id="repository-storage" v-model="repositoryForm.storageId" :required="!editingRepository">
-              <option value="" disabled>{{ repositoryStorageOptions.length ? t('app.selectStorage') : t('app.noStorageForBackend') }}</option>
-              <option v-for="item in repositoryStorageOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
-            </select>
-            <p class="hint">{{ t('app.storageObjectHint') }} <button class="link-button" type="button" @click="go('storages')">{{ t('app.manageStorages') }}</button></p>
-          </div>
-          <label>{{ t('app.repoUrl') }}<input v-model="repositoryForm.repoUrl" required /></label>
-          <p v-if="activeBackend" class="hint">{{ t('app.repoUrlExamplePrefix') }}{{ activeBackend.repoExample }}{{ t('app.repoUrlExampleSuffix') }} <code>&lt;r2_s3_api&gt;</code>, <code>&lt;bucket&gt;</code>, <code>&lt;prefix&gt;</code>.</p>
-          <label>{{ t('app.resticPassword') }}<input v-model="repositoryForm.password" :required="!keepRepositoryCredentials" type="password" autocomplete="new-password" /></label>
-          <p v-if="editingRepository" class="hint">{{ t(keepRepositoryCredentials ? 'app.keepRepositoryCredentials' : 'app.changeRepositoryBackendHint') }}</p>
-          <div v-if="repositoryFieldsForForm.length" class="variable-box">
-            <label v-for="field in repositoryFieldsForForm" :key="field">{{ field }}<input v-model="repositoryForm.variables[field]" type="text" /></label>
-          </div>
-          <label>{{ t('app.description') }}<textarea v-model="repositoryForm.description" rows="3"></textarea></label>
-          <div class="action-row">
-            <button class="primary" type="submit" :disabled="pending === 'repository'">{{ editingRepository ? t('app.saveChanges') : t('app.save') }}</button>
-            <button v-if="editingRepository" class="ghost" type="button" :disabled="pending === 'repository'" @click="resetRepositoryForm">{{ t('app.cancelEdit') }}</button>
-          </div>
-        </form>
-        <section class="repo-list">
-          <div class="section-toolbar">
-            <div><p class="eyebrow">saved</p><h2>{{ t('app.savedRepositories') }}</h2><p class="hint">{{ t('app.repositorySnapshotHint') }}</p></div>
-            <button class="ghost" type="button" :disabled="pending === 'detect-all' || repositories.length === 0" @click="detectAllRepositories">{{ pending === 'detect-all' ? t('app.checking') : t('app.checkAll') }}</button>
-          </div>
-          <div class="repo-grid">
-            <article v-for="repository in repositories" :key="repository.id" class="repo-card" @dblclick="openRepositorySnapshots(repository)">
-              <div class="card-head">
-                <span :class="['backend-badge', backendClass(repository.backend)]">{{ repository.backend }}</span>
-                <span :class="['status-dot', checkClass(repository)]"></span>
-              </div>
-              <h3>{{ repository.name }}</h3>
-              <p class="repo-url">{{ repository.repoUrl }}</p>
-              <p v-if="repository.storageId" class="muted repo-storage">{{ t('app.storageObject') }} · {{ storageNames.get(repository.storageId) || '-' }}</p>
-              <p :class="['check-line', checkClass(repository)]">{{ checkText(repository) }}</p>
-              <dl v-if="repositoryInsights.get(repository.id)" class="repo-usage">
-                <div><dt>{{ t('app.storedSize') }}</dt><dd>{{ usageText(repositoryInsights.get(repository.id)!) }}</dd></div>
-                <div><dt>{{ t('app.lastBackup') }}</dt><dd :class="{ bad: repositoryInsights.get(repository.id)!.stale && !repositoryInsights.get(repository.id)!.error }">{{ lastBackupText(repositoryInsights.get(repository.id)!) }}</dd></div>
-              </dl>
-              <p v-else-if="insightsLoading" class="repo-usage muted">{{ t('app.usageLoading') }}</p>
-              <p v-if="repository.description" class="muted">{{ repository.description }}</p>
-              <div class="card-actions"><button class="ghost" type="button" :disabled="pending === `detect-repository-${repository.id}`" @click.stop="detectRepository(repository)">{{ pending === `detect-repository-${repository.id}` ? t('app.checking') : t('app.detect') }}</button><button class="ghost" type="button" @click.stop="openRepositorySnapshots(repository)">{{ t('app.snapshots') }}</button><button class="ghost" type="button" :disabled="pending === 'repository'" @click.stop="editRepository(repository)">{{ t('app.edit') }}</button><button class="ghost" type="button" :disabled="pending === 'repository'" @click.stop="deleteRepository(repository)">{{ t('app.delete') }}</button></div>
-            </article>
-            <p v-if="repositories.length === 0" class="empty-state">{{ t('app.noRepositories') }}</p>
-          </div>
-        </section>
+      <!-- Storage objects -->
+      <section v-if="activeView === 'storages'" class="page">
+        <p class="hint">{{ t('app.savedStoragesHint') }}</p>
+        <div class="repo-grid">
+          <article v-for="item in storages" :key="item.id" class="repo-card storage-card">
+            <div class="card-head"><span :class="['backend-badge', backendClass(item.backend)]">{{ item.backend }}</span><span class="count-chip">{{ t('app.usedByCount', { count: item.repositoryCount }) }}</span></div>
+            <h3>{{ item.name }}</h3>
+            <dl class="kv-list">
+              <div v-for="(value, key) in item.variables" :key="key"><dt>{{ key }}</dt><dd>{{ value }}</dd></div>
+              <div><dt>{{ t('app.usedByRepositories') }}</dt><dd>{{ item.repositoryCount }}</dd></div>
+            </dl>
+            <p v-if="item.description" class="muted small-text">{{ item.description }}</p>
+            <div class="card-actions">
+              <button class="ghost small" type="button" :disabled="pending === 'storage'" @click="editStorage(item)">{{ t('app.edit') }}</button>
+              <button class="ghost small danger" type="button" :disabled="pending === 'storage' || item.repositoryCount > 0" :title="item.repositoryCount > 0 ? t('app.storageInUse', { count: item.repositoryCount }) : ''" @click="deleteStorage(item)">{{ t('app.delete') }}</button>
+            </div>
+          </article>
+        </div>
+        <div v-if="storages.length === 0" class="empty-state">
+          <AppIcon name="drive" /><p>{{ t('app.noStorages') }}</p>
+          <button class="primary" type="button" @click="openNewStorage"><AppIcon name="plus" />{{ t('app.newStorage') }}</button>
+        </div>
+
+        <SideDrawer :open="storageDrawerOpen" :title="editingStorage ? t('app.editStorage') : t('app.newStorage')" :subtitle="t('app.storageFormHint')" :close-label="t('app.close')" @close="closeStorageDrawer">
+          <form class="form-stack" @submit.prevent="submitStorage">
+            <label>{{ t('app.storageName') }}<input ref="storageNameInput" v-model="storageForm.name" required maxlength="80" placeholder="cloudflare-main" /></label>
+            <div class="field-stack"><label for="storage-backend">{{ t('app.backend') }}</label>
+              <select id="storage-backend" :value="storageForm.backend" :disabled="pending === 'storage' || (editingStorage?.repositoryCount || 0) > 0" @change="changeStorageBackend(($event.target as HTMLSelectElement).value)">
+                <option v-for="backend in storageBackends" :key="backend.id" :value="backend.id">{{ backend.name }}</option>
+              </select>
+            </div>
+            <div class="variable-box">
+              <label v-for="field in storageAccountFields[storageForm.backend] || []" :key="field">{{ field }}<input v-model="storageForm.variables[field]" :type="storageSecretFields.includes(field) ? 'password' : 'text'" :autocomplete="storageSecretFields.includes(field) ? 'new-password' : 'off'" :placeholder="editingStorage && storageSecretFields.includes(field) ? t('app.keepSecretPlaceholder') : ''" /></label>
+            </div>
+            <p v-if="editingStorage" class="hint">{{ t('app.storageEditHint') }}</p>
+            <label>{{ t('app.description') }}<textarea v-model="storageForm.description" rows="2" maxlength="500"></textarea></label>
+            <div class="drawer-actions">
+              <button class="ghost" type="button" :disabled="pending === 'storage'" @click="closeStorageDrawer">{{ t('app.cancelEdit') }}</button>
+              <button class="primary" type="submit" :disabled="pending === 'storage'">{{ editingStorage ? t('app.saveChanges') : t('app.save') }}</button>
+            </div>
+          </form>
+        </SideDrawer>
       </section>
 
-      <section v-if="activeView === 'builder'" class="script-generator">
-        <form class="config-panel" aria-labelledby="script-form-title" @submit.prevent="submitGenerate">
-          <div class="section-title"><p class="eyebrow">script</p><h2 id="script-form-title" ref="scriptHeading" tabindex="-1">{{ editingScriptId || editingLegacyFile ? t('app.editScriptSettings') : builderForm.restoreMode ? t('app.generateRestoreScript') : t('app.generateBackupScript') }}</h2><p>{{ builderForm.restoreMode ? t('app.generateRestoreScriptHint') : t('app.generateScriptHint') }}</p></div>
-          <p v-if="editingLegacyFile" class="hint">{{ t('app.legacyScriptEditHint') }}</p>
-          <p v-else-if="editingScriptId" class="hint">{{ t('app.regenerateScriptHint') }}</p>
-          <p v-if="(editingScriptId || editingLegacyFile) && !builderForm.repositoryId" class="warning">{{ t('app.selectSavedScriptRepository') }}</p>
-          <div class="field-stack"><label for="script-repository">{{ t('app.targetRepository') }}</label><select id="script-repository" v-model="builderForm.repositoryId" required><option value="" disabled>{{ t('app.selectRepository') }}</option><option v-for="repository in repositories" :key="repository.id" :value="repository.id">{{ repository.name }} ({{ repository.backend }})</option></select></div>
-          <div class="field-grid compact">
-            <div class="field-stack"><label for="script-type">{{ t('app.scriptType') }}</label><select id="script-type" v-model="builderForm.scriptType"><option v-for="type in scriptTypeOptions" :key="type" :value="type">{{ type }}</option></select></div>
-            <label>{{ t('app.secretMode') }}<select v-model="builderForm.secretMode"><option value="inline">{{ t('app.inlineReady') }}</option><option value="placeholder">{{ t('app.placeholder') }}</option></select></label>
-          </div>
-          <label class="checkbox mode-switch"><input v-model="builderForm.restoreMode" type="checkbox" /> {{ t('app.restoreMode') }}</label>
-          <p class="hint">{{ builderForm.restoreMode ? t('app.restoreModeHint') : t('app.backupModeHint') }}</p>
-          <p v-if="builderForm.secretMode === 'inline'" class="warning">{{ t('app.inlineSecretWarning') }}</p>
-          <label v-if="!builderForm.restoreMode">{{ t('app.sourceDirs') }}<textarea v-model="builderForm.sourceDirsText" rows="3" :placeholder="t('app.sourceDirsPlaceholder')"></textarea></label>
-          <div v-if="builderForm.restoreMode" class="restore-config-box">
+      <!-- Scripts -->
+      <section v-if="activeView === 'builder'" class="page script-generator">
+        <form class="panel config-panel" aria-labelledby="script-form-title" @submit.prevent="submitGenerate">
+          <header class="panel-head"><div><h2 id="script-form-title" ref="scriptHeading" tabindex="-1">{{ editingScriptId || editingLegacyFile ? t('app.editScriptSettings') : builderForm.restoreMode ? t('app.generateRestoreScript') : t('app.generateBackupScript') }}</h2><p class="muted">{{ builderForm.restoreMode ? t('app.generateRestoreScriptHint') : t('app.generateScriptHint') }}</p></div></header>
+          <div class="config-scroll">
+            <p v-if="editingLegacyFile" class="hint">{{ t('app.legacyScriptEditHint') }}</p>
+            <p v-else-if="editingScriptId" class="hint">{{ t('app.regenerateScriptHint') }}</p>
+            <p v-if="(editingScriptId || editingLegacyFile) && !builderForm.repositoryId" class="warning">{{ t('app.selectSavedScriptRepository') }}</p>
+            <div class="field-stack"><label for="script-repository">{{ t('app.targetRepository') }}</label><select id="script-repository" v-model="builderForm.repositoryId" required><option value="" disabled>{{ t('app.selectRepository') }}</option><option v-for="repository in repositories" :key="repository.id" :value="repository.id">{{ repository.name }} ({{ repository.backend }})</option></select></div>
             <div class="field-grid compact">
-              <label>{{ t('app.restoreSnapshotId') }}<input v-model="builderForm.restoreSnapshotId" placeholder="latest" /></label>
-              <label>{{ t('app.restoreTargetDir') }}<input v-model="builderForm.restoreTargetDir" placeholder="/restore" /></label>
+              <div class="field-stack"><label for="script-type">{{ t('app.scriptType') }}</label><select id="script-type" v-model="builderForm.scriptType"><option v-for="type in scriptTypeOptions" :key="type" :value="type">{{ type }}</option></select></div>
+              <label>{{ t('app.secretMode') }}<select v-model="builderForm.secretMode"><option value="inline">{{ t('app.inlineReady') }}</option><option value="placeholder">{{ t('app.placeholder') }}</option></select></label>
             </div>
-            <label>{{ t('app.restoreIncludePaths') }}<textarea v-model="builderForm.restorePathsText" rows="3" :placeholder="t('app.restoreIncludePathsPlaceholder')"></textarea></label>
-            <label>{{ t('app.hostName') }}<input v-model="builderForm.host" :placeholder="t('app.restoreHostPlaceholder')" /></label>
-            <p class="hint">{{ t('app.restoreLatestFilterHint') }}</p>
-          </div>
-          <div class="field-grid compact">
-            <label>{{ t('app.tags') }}<input v-model="builderForm.tagsText" placeholder="daily,server-a" /></label>
-            <label v-if="!builderForm.restoreMode && builderForm.scriptType === 'cron'">{{ t('app.cron') }}<input v-model="builderForm.cron" /></label>
-            <p v-if="!builderForm.restoreMode && builderForm.scriptType === 'cron'" class="hint">{{ t('app.cronOnlyHint') }}</p>
-          </div>
-
-          <details v-if="!builderForm.restoreMode" class="option-panel">
-            <summary>{{ t('app.backupOptions') }}</summary>
-            <div class="option-grid">
-              <label>{{ t('app.excludeExtensions') }}<input v-model="builderForm.excludeExtensionsText" placeholder="tmp,log,cache" /></label>
-              <label>{{ t('app.excludePatterns') }}<input v-model="builderForm.excludePatternsText" placeholder="node_modules,*.bak,/tmp/**" /></label>
-              <label>{{ t('app.excludeIfPresent') }}<input v-model="builderForm.excludeIfPresentText" placeholder=".nobackup,CACHEDIR.TAG" /></label>
-              <label>{{ t('app.excludeLargerThan') }}<input v-model="builderForm.excludeLargerThan" placeholder="2G, 500M" /></label>
-              <label>{{ t('app.hostName') }}<input v-model="builderForm.host" :placeholder="t('app.defaultHostname')" /></label>
-              <label>{{ t('app.compression') }}<select v-model="builderForm.compression"><option value="auto">auto</option><option value="off">off</option><option value="max">max</option><option value="">{{ t('app.unspecified') }}</option></select></label>
-              <label>{{ t('app.uploadLimit') }}<input v-model.number="builderForm.uploadLimitKB" type="number" min="0" /></label>
-              <label>{{ t('app.downloadLimit') }}<input v-model.number="builderForm.downloadLimitKB" type="number" min="0" /></label>
-              <label>{{ t('app.readConcurrency') }}<input v-model.number="builderForm.readConcurrency" type="number" min="0" /></label>
-            </div>
-            <div class="checkbox-grid">
-              <label class="checkbox"><input v-model="builderForm.initIfMissing" type="checkbox" /> {{ t('app.initIfMissing') }}</label>
-              <label class="checkbox"><input v-model="builderForm.excludeCaches" type="checkbox" /> {{ t('app.excludeCaches') }}</label>
-              <label class="checkbox"><input v-model="builderForm.excludeCloudFiles" type="checkbox" /> {{ t('app.excludeCloudFiles') }}</label>
-              <label class="checkbox"><input v-model="builderForm.oneFileSystem" type="checkbox" /> {{ t('app.oneFileSystem') }}</label>
-              <label class="checkbox"><input v-model="builderForm.useFsSnapshot" type="checkbox" /> Windows VSS</label>
-              <label class="checkbox"><input v-model="builderForm.dryRun" type="checkbox" /> {{ t('app.dryRun') }}</label>
-            </div>
-          </details>
-
-          <details v-if="!builderForm.restoreMode" class="option-panel" open>
-            <summary>{{ t('app.retentionAndNotifications') }}</summary>
-            <div class="retention-grid">
-              <label>keepLast<input v-model.number="builderForm.keepLast" type="number" min="0" /></label>
-              <label>keepDaily<input v-model.number="builderForm.keepDaily" type="number" min="0" /></label>
-              <label>keepWeekly<input v-model.number="builderForm.keepWeekly" type="number" min="0" /></label>
-              <label>keepMonthly<input v-model.number="builderForm.keepMonthly" type="number" min="0" /></label>
-              <label>keepYearly<input v-model.number="builderForm.keepYearly" type="number" min="0" /></label>
-              <label>keepWithin<input v-model="builderForm.keepWithin" placeholder="30d" /></label>
-            </div>
-            <p class="hint">{{ t('app.defaultRetentionHint') }}</p>
-            <div class="checkbox-grid">
-              <label class="checkbox"><input v-model="builderForm.prune" type="checkbox" /> {{ t('app.pruneAfterForget') }}</label>
-              <label v-if="builderForm.scriptType !== 'cron'" class="checkbox"><input v-model="builderForm.runCheck" type="checkbox" /> {{ t('app.runCheck') }}</label>
-            </div>
-            <template v-if="builderForm.runCheck && builderForm.scriptType !== 'cron'">
-              <label>{{ t('app.checkReadDataSubset') }}<input v-model="builderForm.checkReadDataSubset" placeholder="5%" /></label>
-              <p class="hint">{{ t('app.runCheckHint') }}</p>
-            </template>
-            <div v-if="builderForm.scriptType !== 'cron'" class="notify-options">
-              <div class="section-title"><p class="eyebrow">notify</p><h3>{{ t('app.notificationOptions') }}</h3><p>{{ t('app.notificationOptionsHint') }}</p></div>
-              <div class="checkbox-grid">
-                <label v-for="channel in notifications" :key="channel.id" class="checkbox"><input v-model="builderForm.notifyChannelIds" type="checkbox" :value="channel.id" /> {{ channel.name }} · {{ channel.type }}</label>
+            <label class="switch-row"><input v-model="builderForm.restoreMode" type="checkbox" role="switch" /><span><b>{{ t('app.restoreMode') }}</b><small>{{ builderForm.restoreMode ? t('app.restoreModeHint') : t('app.backupModeHint') }}</small></span></label>
+            <p v-if="builderForm.secretMode === 'inline'" class="warning">{{ t('app.inlineSecretWarning') }}</p>
+            <label v-if="!builderForm.restoreMode">{{ t('app.sourceDirs') }}<textarea v-model="builderForm.sourceDirsText" rows="3" :placeholder="t('app.sourceDirsPlaceholder')"></textarea></label>
+            <div v-if="builderForm.restoreMode" class="restore-config-box">
+              <div class="field-grid compact">
+                <label>{{ t('app.restoreSnapshotId') }}<input v-model="builderForm.restoreSnapshotId" placeholder="latest" /></label>
+                <label>{{ t('app.restoreTargetDir') }}<input v-model="builderForm.restoreTargetDir" placeholder="/restore" /></label>
               </div>
-              <p v-if="missingScriptNotifications.length" class="warning">{{ t('app.missingScriptNotifications') }}</p>
-              <p v-if="notifications.length === 0" class="hint">{{ t('app.addNotificationFirst') }}</p>
-              <div class="checkbox-grid">
-                <label class="checkbox"><input v-model="builderForm.notifyOnSuccess" type="checkbox" /> {{ t('app.successNotification') }}</label>
-                <label class="checkbox"><input v-model="builderForm.notifyOnBackupFailed" type="checkbox" /> {{ t('app.backupFailedNotification') }}</label>
-                <label class="checkbox"><input v-model="builderForm.notifyOnPruneFailed" type="checkbox" /> {{ t('app.pruneFailedNotification') }}</label>
-                <label class="checkbox"><input v-model="builderForm.notifyOnPruneSuccess" type="checkbox" /> {{ t('app.pruneSuccessNotification') }}</label>
-                <label v-if="builderForm.runCheck" class="checkbox"><input v-model="builderForm.notifyOnCheckFailed" type="checkbox" /> {{ t('app.checkFailedNotification') }}</label>
-                <label class="checkbox"><input v-model="builderForm.notifyOnUnlock" type="checkbox" /> {{ t('app.unlockNotification') }}</label>
-              </div>
+              <label>{{ t('app.restoreIncludePaths') }}<textarea v-model="builderForm.restorePathsText" rows="3" :placeholder="t('app.restoreIncludePathsPlaceholder')"></textarea></label>
+              <label>{{ t('app.hostName') }}<input v-model="builderForm.host" :placeholder="t('app.restoreHostPlaceholder')" /></label>
+              <p class="hint">{{ t('app.restoreLatestFilterHint') }}</p>
             </div>
-          </details>
-          <div class="action-row submit-btn">
-            <button class="primary" type="submit" :disabled="pending === 'generate' || repositories.length === 0">{{ pending === 'generate' ? t('app.generating') : editingScriptId ? t('app.saveRegeneratedScript') : editingLegacyFile ? t('app.saveLegacyScriptCopy') : t('app.generate') }}</button>
+            <div class="field-grid compact">
+              <label>{{ t('app.tags') }}<input v-model="builderForm.tagsText" placeholder="daily,server-a" /></label>
+              <label v-if="!builderForm.restoreMode && builderForm.scriptType === 'cron'">{{ t('app.cron') }}<input v-model="builderForm.cron" /></label>
+              <p v-if="!builderForm.restoreMode && builderForm.scriptType === 'cron'" class="hint">{{ t('app.cronOnlyHint') }}</p>
+            </div>
+
+            <details v-if="!builderForm.restoreMode" class="option-panel">
+              <summary>{{ t('app.backupOptions') }}</summary>
+              <div class="option-grid">
+                <label>{{ t('app.excludeExtensions') }}<input v-model="builderForm.excludeExtensionsText" placeholder="tmp,log,cache" /></label>
+                <label>{{ t('app.excludePatterns') }}<input v-model="builderForm.excludePatternsText" placeholder="node_modules,*.bak,/tmp/**" /></label>
+                <label>{{ t('app.excludeIfPresent') }}<input v-model="builderForm.excludeIfPresentText" placeholder=".nobackup,CACHEDIR.TAG" /></label>
+                <label>{{ t('app.excludeLargerThan') }}<input v-model="builderForm.excludeLargerThan" placeholder="2G, 500M" /></label>
+                <label>{{ t('app.hostName') }}<input v-model="builderForm.host" :placeholder="t('app.defaultHostname')" /></label>
+                <label>{{ t('app.compression') }}<select v-model="builderForm.compression"><option value="auto">auto</option><option value="off">off</option><option value="max">max</option><option value="">{{ t('app.unspecified') }}</option></select></label>
+                <label>{{ t('app.uploadLimit') }}<input v-model.number="builderForm.uploadLimitKB" type="number" min="0" /></label>
+                <label>{{ t('app.downloadLimit') }}<input v-model.number="builderForm.downloadLimitKB" type="number" min="0" /></label>
+                <label>{{ t('app.readConcurrency') }}<input v-model.number="builderForm.readConcurrency" type="number" min="0" /></label>
+              </div>
+              <div class="checkbox-grid">
+                <label class="checkbox"><input v-model="builderForm.initIfMissing" type="checkbox" /> {{ t('app.initIfMissing') }}</label>
+                <label class="checkbox"><input v-model="builderForm.excludeCaches" type="checkbox" /> {{ t('app.excludeCaches') }}</label>
+                <label class="checkbox"><input v-model="builderForm.excludeCloudFiles" type="checkbox" /> {{ t('app.excludeCloudFiles') }}</label>
+                <label class="checkbox"><input v-model="builderForm.oneFileSystem" type="checkbox" /> {{ t('app.oneFileSystem') }}</label>
+                <label class="checkbox"><input v-model="builderForm.useFsSnapshot" type="checkbox" /> Windows VSS</label>
+                <label class="checkbox"><input v-model="builderForm.dryRun" type="checkbox" /> {{ t('app.dryRun') }}</label>
+              </div>
+            </details>
+
+            <details v-if="!builderForm.restoreMode" class="option-panel" open>
+              <summary>{{ t('app.retentionAndNotifications') }}</summary>
+              <div class="retention-grid">
+                <label>keepLast<input v-model.number="builderForm.keepLast" type="number" min="0" /></label>
+                <label>keepDaily<input v-model.number="builderForm.keepDaily" type="number" min="0" /></label>
+                <label>keepWeekly<input v-model.number="builderForm.keepWeekly" type="number" min="0" /></label>
+                <label>keepMonthly<input v-model.number="builderForm.keepMonthly" type="number" min="0" /></label>
+                <label>keepYearly<input v-model.number="builderForm.keepYearly" type="number" min="0" /></label>
+                <label>keepWithin<input v-model="builderForm.keepWithin" placeholder="30d" /></label>
+              </div>
+              <p class="hint">{{ t('app.defaultRetentionHint') }}</p>
+              <div class="checkbox-grid">
+                <label class="checkbox"><input v-model="builderForm.prune" type="checkbox" /> {{ t('app.pruneAfterForget') }}</label>
+                <label v-if="builderForm.scriptType !== 'cron'" class="checkbox"><input v-model="builderForm.runCheck" type="checkbox" /> {{ t('app.runCheck') }}</label>
+              </div>
+              <template v-if="builderForm.runCheck && builderForm.scriptType !== 'cron'">
+                <label>{{ t('app.checkReadDataSubset') }}<input v-model="builderForm.checkReadDataSubset" placeholder="5%" /></label>
+                <p class="hint">{{ t('app.runCheckHint') }}</p>
+              </template>
+              <div v-if="builderForm.scriptType !== 'cron'" class="notify-options">
+                <div><h3>{{ t('app.notificationOptions') }}</h3><p class="hint">{{ t('app.notificationOptionsHint') }}</p></div>
+                <div class="checkbox-grid">
+                  <label v-for="channel in notifications" :key="channel.id" class="checkbox"><input v-model="builderForm.notifyChannelIds" type="checkbox" :value="channel.id" /> {{ channel.name }} · {{ channel.type }}</label>
+                </div>
+                <p v-if="missingScriptNotifications.length" class="warning">{{ t('app.missingScriptNotifications') }}</p>
+                <p v-if="notifications.length === 0" class="hint">{{ t('app.addNotificationFirst') }}</p>
+                <div class="checkbox-grid">
+                  <label class="checkbox"><input v-model="builderForm.notifyOnSuccess" type="checkbox" /> {{ t('app.successNotification') }}</label>
+                  <label class="checkbox"><input v-model="builderForm.notifyOnBackupFailed" type="checkbox" /> {{ t('app.backupFailedNotification') }}</label>
+                  <label class="checkbox"><input v-model="builderForm.notifyOnPruneFailed" type="checkbox" /> {{ t('app.pruneFailedNotification') }}</label>
+                  <label class="checkbox"><input v-model="builderForm.notifyOnPruneSuccess" type="checkbox" /> {{ t('app.pruneSuccessNotification') }}</label>
+                  <label v-if="builderForm.runCheck" class="checkbox"><input v-model="builderForm.notifyOnCheckFailed" type="checkbox" /> {{ t('app.checkFailedNotification') }}</label>
+                  <label class="checkbox"><input v-model="builderForm.notifyOnUnlock" type="checkbox" /> {{ t('app.unlockNotification') }}</label>
+                </div>
+              </div>
+            </details>
+          </div>
+          <div class="panel-foot">
             <button v-if="editingScriptId || editingLegacyFile" class="ghost" type="button" :disabled="pending === 'generate'" @click="resetScriptEditor">{{ t('app.cancelEdit') }}</button>
+            <button class="primary" type="submit" :disabled="pending === 'generate' || repositories.length === 0">{{ pending === 'generate' ? t('app.generating') : editingScriptId ? t('app.saveRegeneratedScript') : editingLegacyFile ? t('app.saveLegacyScriptCopy') : t('app.generate') }}</button>
           </div>
         </form>
 
         <section class="code-panel">
-          <div v-if="selectedGeneratedFile" class="code-file-toolbar action-row">
+          <div v-if="selectedGeneratedFile" class="code-file-toolbar">
             <code>{{ selectedGeneratedFile.name }}</code>
-            <button class="ghost" type="button" @click="downloadGeneratedFile(selectedGeneratedFile)">{{ t('app.download') }}</button>
+            <button class="ghost small" type="button" @click="downloadGeneratedFile(selectedGeneratedFile)"><AppIcon name="download" />{{ t('app.download') }}</button>
           </div>
           <textarea v-if="selectedGeneratedFile" class="code-editor" :aria-label="selectedGeneratedFile.name" :value="selectedGeneratedFile.content" :readonly="pending === 'generate'" spellcheck="false" @input="updateGeneratedFileContent(($event.target as HTMLTextAreaElement).value)"></textarea>
-          <div v-else class="empty-state">{{ t('app.generatedFileEmptyHint') }}</div>
+          <div v-else class="code-empty"><AppIcon name="code" /><p>{{ scriptsLoading ? t('app.refreshing') : t('app.generatedFileEmptyHint') }}</p></div>
         </section>
 
-        <section class="generated-list-panel">
-          <div class="section-toolbar">
-            <div><p class="eyebrow">generated</p><h2>{{ t('app.generatedScripts') }}</h2><p class="hint">{{ t('app.savedScriptsHint') }}</p></div>
+        <section class="panel generated-list-panel">
+          <header class="panel-head">
+            <div><h2>{{ t('app.generatedScripts') }}</h2><p class="muted">{{ t('app.savedScriptsHint') }}</p></div>
             <div v-if="savedScripts.length || generatedFiles.length" class="action-row">
               <button class="ghost" type="button" :disabled="pending === 'generate'" @click="clearGeneratedFiles">{{ t('app.clear') }}</button>
-              <button class="primary" type="button" @click="downloadAllScripts">{{ t('app.downloadAll') }}</button>
+              <button class="primary" type="button" @click="downloadAllScripts"><AppIcon name="download" />{{ t('app.downloadAll') }}</button>
             </div>
-          </div>
+          </header>
           <div v-if="savedScripts.length" class="generated-file-grid">
             <article v-for="script in savedScripts" :key="script.id" :class="['saved-script-card', { active: editingScriptId === script.id }]">
-              <div class="card-head"><strong>{{ repositories.find((item) => item.id === script.input.repositoryId)?.name || script.repositoryName || t('app.selectRepository') }}</strong><small>{{ script.input.scriptType }} · {{ t(script.input.mode === 'restore' ? 'app.restoreMode' : 'app.scriptBackupMode') }}</small></div>
+              <div class="card-head"><strong>{{ repositories.find((item) => item.id === script.input.repositoryId)?.name || script.repositoryName || t('app.selectRepository') }}</strong><small class="type-chip">{{ script.input.scriptType }} · {{ t(script.input.mode === 'restore' ? 'app.restoreMode' : 'app.scriptBackupMode') }}</small></div>
               <p class="hint script-target">{{ script.input.mode === 'restore' ? script.input.restore.targetDir : script.input.sourceDirs.join(', ') }}</p>
               <div class="tabs">
                 <button v-for="file in script.files" :key="file.name" type="button" :aria-pressed="selectedFile?.scriptId === script.id && selectedFile?.name === file.name" @click="selectGeneratedFile(file, script.id)">{{ file.name }}</button>
               </div>
               <div class="action-row">
-                <button class="ghost" type="button" :disabled="pending === 'generate'" @click="editSavedScript(script)">{{ t('app.editScriptSettings') }}</button>
-                <button class="ghost" type="button" @click="downloadGeneratedFiles(script.files)">{{ t('app.download') }}</button>
-                <button class="ghost" type="button" :disabled="pending === 'generate'" @click="deleteSavedScript(script)">{{ t('app.delete') }}</button>
+                <button class="ghost small" type="button" :disabled="pending === 'generate'" @click="editSavedScript(script)">{{ t('app.editScriptSettings') }}</button>
+                <button class="ghost small" type="button" @click="downloadGeneratedFiles(script.files)">{{ t('app.download') }}</button>
+                <button class="ghost small danger" type="button" :disabled="pending === 'generate'" @click="deleteSavedScript(script)">{{ t('app.delete') }}</button>
               </div>
             </article>
           </div>
@@ -1930,48 +2137,66 @@ onUnmounted(() => {
               <article v-for="file in generatedFiles" :key="file.name" :class="['generated-file-card', { active: selectedFile?.scriptId === '' && selectedFile?.name === file.name }]">
                 <button type="button" @click="selectGeneratedFile(file)"><span>{{ file.name }}</span><small>{{ formatDate(file.savedAt) }}</small></button>
                 <div class="action-row">
-                  <button v-if="legacyScriptInputs.get(file.name)" class="ghost" type="button" :disabled="pending === 'generate'" @click="editLegacyScript(file)">{{ t('app.editScriptSettings') }}</button>
-                  <button class="ghost" type="button" @click="downloadGeneratedFile(file)">{{ t('app.download') }}</button>
-                  <button class="ghost" type="button" :disabled="pending === 'generate'" @click="deleteGeneratedFile(file)">{{ t('app.delete') }}</button>
+                  <button v-if="legacyScriptInputs.get(file.name)" class="ghost small" type="button" :disabled="pending === 'generate'" @click="editLegacyScript(file)">{{ t('app.editScriptSettings') }}</button>
+                  <button class="ghost small" type="button" @click="downloadGeneratedFile(file)">{{ t('app.download') }}</button>
+                  <button class="ghost small danger" type="button" :disabled="pending === 'generate'" @click="deleteGeneratedFile(file)">{{ t('app.delete') }}</button>
                 </div>
               </article>
             </div>
           </template>
-          <p v-if="!savedScripts.length && !generatedFiles.length" class="empty-state">{{ t('app.noGeneratedFiles') }}</p>
+          <div v-if="scriptsLoading && !savedScripts.length" class="skeleton-rows" aria-hidden="true"><span></span><span></span></div>
+          <p v-else-if="!savedScripts.length && !generatedFiles.length" class="empty-state">{{ t('app.noGeneratedFiles') }}</p>
         </section>
       </section>
 
-      <section v-if="activeView === 'notifications'" class="two-column">
-        <form class="card" @submit.prevent="submitNotification">
-          <div class="section-title"><p class="eyebrow">notify</p><h2>{{ editingNotificationId ? t('app.editNotification') : t('app.createNotification') }}</h2><p>{{ t('app.notificationFormHint') }}</p></div>
-          <label>{{ t('app.name') }}<input v-model="notificationForm.name" required /></label>
-          <label>{{ t('app.type') }}<select v-model="notificationForm.type"><option v-for="template in notificationTemplates" :key="template.type" :value="template.type">{{ template.name }}</option></select></label>
-          <div class="variable-box"><label v-for="field in activeNotificationTemplate?.fields || []" :key="field">{{ field }}<input v-model="notificationForm.settings[field]" :type="field.includes('token') || field === 'password' ? 'password' : 'text'" /></label></div>
-          <div class="action-row settings-actions"><button class="primary" type="submit" :disabled="pending === 'notification'">{{ editingNotificationId ? t('app.saveChanges') : t('app.save') }}</button><button v-if="editingNotificationId" class="ghost" type="button" @click="resetNotificationForm">{{ t('app.cancelEdit') }}</button></div>
-        </form>
-        <section class="stack">
-          <article class="card notification-content">
-            <div class="section-title"><p class="eyebrow">remote script</p><h2>{{ t('app.notificationContent') }}</h2><p>{{ t('app.notificationContentHint') }}</p></div>
-            <div class="notification-events">
-              <div><b>backup_success</b><span>{{ t('app.backupSuccessEvent') }}</span></div>
-              <div><b>backup_failed</b><span>{{ t('app.backupFailedEvent') }}</span></div>
-              <div><b>forget_prune_failed</b><span>{{ t('app.pruneFailedEvent') }}</span></div>
+      <!-- Notifications -->
+      <section v-if="activeView === 'notifications'" class="page notifications-page">
+        <div class="stack">
+          <article v-for="item in notifications" :key="item.id" class="list-card">
+            <div class="list-card-main"><span class="list-icon"><AppIcon :name="item.type === 'webhook' ? 'send' : 'bell'" /></span><div><h3>{{ item.name }}</h3><p>{{ item.type }}</p></div></div>
+            <div class="action-row">
+              <button class="ghost small" type="button" @click="editNotification(item)">{{ t('app.edit') }}</button>
+              <button class="ghost small" type="button" :disabled="pending === `test-notification-${item.id}`" @click="sendTestNotification(item)">{{ pending === `test-notification-${item.id}` ? t('app.testing') : t('app.testSend') }}</button>
+              <button class="ghost small danger" type="button" @click="deleteNotification(item)">{{ t('app.delete') }}</button>
             </div>
-            <p class="hint">{{ t('app.notificationPayloadHint') }} <code>{ event, title, details }</code>.</p>
           </article>
-          <article v-for="item in notifications" :key="item.id" class="list-card"><div><h3>{{ item.name }}</h3><p>{{ item.type }}</p></div><div class="action-row"><button class="ghost" type="button" @click="editNotification(item)">{{ t('app.edit') }}</button><button class="ghost" type="button" :disabled="pending === `test-notification-${item.id}`" @click="sendTestNotification(item)">{{ pending === `test-notification-${item.id}` ? t('app.testing') : t('app.testSend') }}</button><button class="ghost" type="button" @click="deleteNotification(item)">{{ t('app.delete') }}</button></div></article>
-          <p v-if="notifications.length === 0" class="empty-state">{{ t('app.noNotifications') }}</p>
-        </section>
+          <div v-if="notifications.length === 0" class="empty-state">
+            <AppIcon name="bell" /><p>{{ t('app.noNotifications') }}</p>
+            <button class="primary" type="button" @click="openNewNotification"><AppIcon name="plus" />{{ t('app.createNotification') }}</button>
+          </div>
+        </div>
+        <article class="panel notification-content">
+          <header class="panel-head"><div><h2>{{ t('app.notificationContent') }}</h2><p class="muted">{{ t('app.notificationContentHint') }}</p></div></header>
+          <div class="notification-events">
+            <div><b>backup_success</b><span>{{ t('app.backupSuccessEvent') }}</span></div>
+            <div><b>backup_failed</b><span>{{ t('app.backupFailedEvent') }}</span></div>
+            <div><b>forget_prune_failed</b><span>{{ t('app.pruneFailedEvent') }}</span></div>
+          </div>
+          <p class="hint">{{ t('app.notificationPayloadHint') }} <code>{ event, title, details }</code>.</p>
+        </article>
+
+        <SideDrawer :open="notificationDrawerOpen" :title="editingNotificationId ? t('app.editNotification') : t('app.createNotification')" :subtitle="t('app.notificationFormHint')" :close-label="t('app.close')" @close="closeNotificationDrawer">
+          <form class="form-stack" @submit.prevent="submitNotification">
+            <label>{{ t('app.name') }}<input v-model="notificationForm.name" required /></label>
+            <label>{{ t('app.type') }}<select v-model="notificationForm.type"><option v-for="template in notificationTemplates" :key="template.type" :value="template.type">{{ template.name }}</option></select></label>
+            <div class="variable-box"><label v-for="field in activeNotificationTemplate?.fields || []" :key="field">{{ field }}<input v-model="notificationForm.settings[field]" :type="field.includes('token') || field === 'password' ? 'password' : 'text'" /></label></div>
+            <div class="drawer-actions">
+              <button class="ghost" type="button" @click="closeNotificationDrawer">{{ t('app.cancelEdit') }}</button>
+              <button class="primary" type="submit" :disabled="pending === 'notification'">{{ editingNotificationId ? t('app.saveChanges') : t('app.save') }}</button>
+            </div>
+          </form>
+        </SideDrawer>
       </section>
 
-      <section v-if="activeView === 'settings'" class="settings-page">
-        <nav class="settings-section-nav">
-          <button v-for="section in settingsSections" :key="section.key" class="ghost" :class="{ active: activeSettingsSection === section.key }" type="button" @click="setSettingsSection(section.key)">{{ t(`app.${section.labelKey}`) }}</button>
+      <!-- Settings -->
+      <section v-if="activeView === 'settings'" class="page settings-page">
+        <nav class="segmented settings-tabs" :aria-label="t('app.settings')">
+          <button v-for="section in settingsSections" :key="section.key" :class="{ active: activeSettingsSection === section.key }" :aria-pressed="activeSettingsSection === section.key" type="button" @click="setSettingsSection(section.key)">{{ t(`app.${section.labelKey}`) }}</button>
         </nav>
 
-        <article v-if="activeSettingsSection === 'system'" class="card settings-panel">
-          <div class="section-title"><p class="eyebrow">system</p><h2>{{ t('app.system') }}</h2></div>
-          <dl v-if="systemInfo" class="meta">
+        <article v-if="activeSettingsSection === 'system'" class="panel settings-panel">
+          <header class="panel-head"><h2>{{ t('app.system') }}</h2></header>
+          <dl v-if="systemInfo" class="kv-list wide">
             <div><dt>Mode</dt><dd>{{ systemInfo.mode }}</dd></div>
             <div><dt>Version</dt><dd>{{ systemInfo.version }}</dd></div>
             <div><dt>Data</dt><dd>{{ systemInfo.dataDir }}</dd></div>
@@ -1979,34 +2204,34 @@ onUnmounted(() => {
           </dl>
         </article>
 
-        <form v-if="activeSettingsSection === 'freshness'" class="card settings-panel" @submit.prevent="submitStaleSettings">
-          <div class="section-title"><p class="eyebrow">freshness</p><h2>{{ t('app.settingsFreshness') }}</h2><p>{{ t('app.staleSettingsHint') }}</p></div>
+        <form v-if="activeSettingsSection === 'freshness'" class="panel settings-panel" @submit.prevent="submitStaleSettings">
+          <header class="panel-head"><div><h2>{{ t('app.settingsFreshness') }}</h2><p class="muted">{{ t('app.staleSettingsHint') }}</p></div></header>
           <label>{{ t('app.staleDefaultHours') }}<input v-model.number="staleForm.defaultHours" type="number" min="1" max="8784" required :disabled="staleLoading" /></label>
           <div class="retention-grid">
             <label v-for="item in repositories" :key="item.id">{{ item.name }}<input v-model.number="staleForm.repositories[item.id]" type="number" min="1" max="8784" :disabled="staleLoading" :placeholder="t('app.staleUseDefault', { hours: staleForm.defaultHours })" /></label>
           </div>
           <p v-if="repositories.length === 0" class="muted">{{ t('app.noRepositories') }}</p>
-          <div class="action-row settings-actions"><button class="primary" type="submit" :disabled="pending === 'stale-settings' || staleLoading">{{ pending === 'stale-settings' ? t('app.processing') : t('app.save') }}</button></div>
+          <div class="panel-foot"><button class="primary" type="submit" :disabled="pending === 'stale-settings' || staleLoading">{{ pending === 'stale-settings' ? t('app.processing') : t('app.save') }}</button></div>
         </form>
 
-        <article v-if="activeSettingsSection === 'rclone'" class="card settings-panel">
-          <div class="section-title"><p class="eyebrow">rclone</p><h2>{{ t('app.rcloneEnvironment') }}</h2><p>{{ t('app.rcloneEnvironmentHint') }}</p></div>
-          <dl v-if="rcloneStatus" class="meta">
+        <article v-if="activeSettingsSection === 'rclone'" class="panel settings-panel">
+          <header class="panel-head"><div><h2>{{ t('app.rcloneEnvironment') }}</h2><p class="muted">{{ t('app.rcloneEnvironmentHint') }}</p></div></header>
+          <dl v-if="rcloneStatus" class="kv-list wide">
             <div><dt>Binary</dt><dd>{{ rcloneStatus.installed ? (rcloneStatus.version || t('app.installed')) : t('app.rcloneNotDetected') }}</dd></div>
             <div><dt>Config</dt><dd>{{ rcloneStatus.configPath }} · {{ rcloneStatus.configExists ? t('app.exists') : t('app.notCreated') }}</dd></div>
             <div><dt>Host Import</dt><dd>{{ rcloneStatus.importPath }} · {{ rcloneStatus.importPathExists ? t('app.mounted') : t('app.notFound') }}</dd></div>
             <div><dt>Cache</dt><dd>{{ rcloneStatus.cacheDir }}</dd></div>
           </dl>
+          <div v-else class="skeleton-rows" aria-hidden="true"><span></span><span></span></div>
           <div class="action-row settings-actions">
             <button class="ghost" type="button" :disabled="pending === 'rclone-status'" @click="refreshRcloneStatus">{{ pending === 'rclone-status' ? t('app.refreshing') : t('app.refreshStatus') }}</button>
             <button class="ghost" type="button" :disabled="pending === 'rclone-update' || !rcloneStatus?.installed" @click="updateRclone">{{ pending === 'rclone-update' ? t('app.updating') : t('app.updateRclone') }}</button>
             <button class="primary" type="button" :disabled="pending === 'rclone-import'" @click="copyHostRcloneConfig">{{ pending === 'rclone-import' ? t('app.processing') : t('app.copyOrCreateConf') }}</button>
           </div>
           <p class="hint">{{ t('app.rcloneComposeHintPrefix') }} <code>/root/.config/rclone/rclone.conf:/host-rclone/rclone.conf:ro</code>. {{ t('app.rcloneComposeHintSuffix') }} <code>/app/data/rclone/rclone.conf</code>.</p>
-
           <details class="option-panel">
             <summary>{{ t('app.rcloneConfigItems') }}</summary>
-            <div class="section-title"><p>{{ t('app.rcloneConfigItemsHint') }}</p></div>
+            <p class="hint">{{ t('app.rcloneConfigItemsHint') }}</p>
             <div class="action-row settings-actions"><button class="ghost" type="button" :disabled="pending === 'rclone-remotes'" @click="refreshRcloneRemotes">{{ pending === 'rclone-remotes' ? t('app.refreshing') : t('app.refreshList') }}</button></div>
             <section class="rclone-remote-summary">
               <p>{{ t('app.remoteCount', { count: rcloneRemotes.length }) }}</p>
@@ -2018,8 +2243,8 @@ onUnmounted(() => {
           </details>
         </article>
 
-        <article v-if="activeSettingsSection === 'recovery'" class="card settings-panel">
-          <div class="section-title"><p class="eyebrow">backup</p><h2>{{ t('app.importExportRecoveryPack') }}</h2><p>{{ t('app.recoveryPackHint') }}</p></div>
+        <article v-if="activeSettingsSection === 'recovery'" class="panel settings-panel">
+          <header class="panel-head"><div><h2>{{ t('app.importExportRecoveryPack') }}</h2><p class="muted">{{ t('app.recoveryPackHint') }}</p></div></header>
           <div class="field-grid compact">
             <label>{{ t('app.recoveryExportPassword') }}<input v-model="recoveryPackForm.exportPassword" type="password" minlength="8" autocomplete="new-password" :placeholder="t('app.recoveryPasswordPlaceholder')" /></label>
             <label>{{ t('app.recoveryExportPasswordConfirm') }}<input v-model="recoveryPackForm.exportPasswordConfirm" type="password" minlength="8" autocomplete="new-password" :placeholder="t('app.recoveryPasswordPlaceholder')" /></label>
@@ -2034,18 +2259,18 @@ onUnmounted(() => {
           <p class="warning">{{ t('app.recoveryPackWarning') }}</p>
         </article>
 
-        <form v-if="activeSettingsSection === 'password'" class="card settings-panel" @submit.prevent="submitPasswordChange">
-          <h3>{{ t('app.changeWebPassword') }}</h3>
+        <form v-if="activeSettingsSection === 'password'" class="panel settings-panel" @submit.prevent="submitPasswordChange">
+          <header class="panel-head"><h2>{{ t('app.changeWebPassword') }}</h2></header>
           <div class="field-grid compact">
             <label>{{ t('app.currentPassword') }}<input v-model="passwordForm.currentPassword" type="password" required autocomplete="current-password" /></label>
             <label>{{ t('app.newPassword') }}<input v-model="passwordForm.newPassword" type="password" required minlength="8" autocomplete="new-password" /></label>
             <label>{{ t('app.confirmNewPassword') }}<input v-model="passwordForm.confirmPassword" type="password" required minlength="8" autocomplete="new-password" /></label>
           </div>
-          <button class="primary" type="submit" :disabled="pending === 'password'">{{ t('app.saveNewPassword') }}</button>
+          <div class="panel-foot"><button class="primary" type="submit" :disabled="pending === 'password'">{{ t('app.saveNewPassword') }}</button></div>
         </form>
 
-        <article v-if="activeSettingsSection === 'logs'" class="card settings-panel log-panel">
-          <div class="section-title"><p class="eyebrow">logs</p><h2 id="audit-heading">{{ t('app.systemLogs') }}</h2><p>{{ t('app.systemLogsHint') }}</p></div>
+        <article v-if="activeSettingsSection === 'logs'" class="panel settings-panel log-panel">
+          <header class="panel-head"><div><h2 id="audit-heading">{{ t('app.systemLogs') }}</h2><p class="muted">{{ t('app.systemLogsHint') }}</p></div></header>
           <form class="log-toolbar" role="search" aria-labelledby="audit-heading" action="/settings" @submit.prevent="loadLogPage([0], { ...logFilters })">
             <label for="audit-query">{{ t('app.keyword') }}<input id="audit-query" v-model="logFilters.query" name="query" type="search" maxlength="200" spellcheck="false" :placeholder="t('app.logKeywordPlaceholder')" /></label>
             <div class="audit-filter">
@@ -2066,9 +2291,11 @@ onUnmounted(() => {
           </form>
           <div class="action-row">
             <label class="checkbox"><input v-model="logAutoRefresh" type="checkbox" @change="syncLogAutoRefresh" /> {{ t('app.logAutoRefresh') }}</label>
-            <button class="ghost" type="button" :disabled="logLoading || logCursors.length <= 1" @click="loadLogPage(logCursors.slice(0, -1))">{{ t('app.previousPage') }}</button>
-            <span class="page-indicator" aria-live="polite">{{ logCursors.length }}</span>
-            <button class="ghost" type="button" :disabled="logLoading || !nextLogCursor" @click="loadLogPage([...logCursors, nextLogCursor])">{{ t('app.nextPage') }}</button>
+            <div class="pager">
+              <button class="ghost small" type="button" :disabled="logLoading || logCursors.length <= 1" @click="loadLogPage(logCursors.slice(0, -1))">{{ t('app.previousPage') }}</button>
+              <span class="page-indicator" aria-live="polite">{{ logCursors.length }}</span>
+              <button class="ghost small" type="button" :disabled="logLoading || !nextLogCursor" @click="loadLogPage([...logCursors, nextLogCursor])">{{ t('app.nextPage') }}</button>
+            </div>
           </div>
           <p v-if="logError" class="warning" role="alert">{{ logError }}</p>
           <section class="log-viewer" :aria-busy="logLoading" aria-labelledby="audit-heading">
@@ -2088,46 +2315,49 @@ onUnmounted(() => {
         </article>
       </section>
 
-      <div v-if="activeRepositoryModal" class="modal-backdrop" @click.self="closeRepositorySnapshots">
-        <section class="modal-card snapshot-modal">
+      <!-- Snapshot dialog -->
+      <div v-if="activeRepositoryModal" class="modal-backdrop" @mousedown.self="closeRepositorySnapshots">
+        <section class="modal-card snapshot-modal" role="dialog" aria-modal="true" aria-labelledby="snapshot-modal-title">
           <header class="modal-head">
-            <div class="section-title"><p class="eyebrow">snapshots</p><h2>{{ activeSnapshotRepository?.name }}</h2><p>{{ activeSnapshotRepository?.repoUrl }}</p></div>
-            <div class="action-row"><button class="primary" type="button" :disabled="pending === 'snapshots' || snapshotDeleteBusy" @click="querySnapshots()">{{ pending === 'snapshots' ? t('app.querying') : t('app.refresh') }}</button><button class="ghost" type="button" :disabled="snapshotDeleteBusy" @click="closeRepositorySnapshots">{{ t('app.close') }}</button></div>
+            <div><h2 id="snapshot-modal-title">{{ activeSnapshotRepository?.name }}</h2><p class="muted mono">{{ activeSnapshotRepository?.repoUrl }}</p></div>
+            <div class="action-row"><button class="primary" type="button" :disabled="pending === 'snapshots' || snapshotDeleteBusy" @click="querySnapshots()"><AppIcon name="refresh" />{{ pending === 'snapshots' ? t('app.querying') : t('app.refresh') }}</button><button class="ghost" type="button" :disabled="snapshotDeleteBusy" @click="closeRepositorySnapshots">{{ t('app.close') }}</button></div>
           </header>
           <div class="snapshot-summary">
             <span>{{ t('app.snapshotCountSummary', { filtered: filteredSnapshots.length, total: snapshots.length }) }}</span>
             <span>{{ activeSnapshotRepository?.backend }}</span>
           </div>
           <div class="snapshot-tools">
-            <input :value="snapshotSearch" :placeholder="t('app.snapshotSearchPlaceholder')" @input="setSnapshotSearch(($event.target as HTMLInputElement).value)" />
-            <div class="action-row"><button class="ghost" type="button" :disabled="snapshotPage <= 1" @click="changeSnapshotPage(-1)">{{ t('app.previousPage') }}</button><span class="page-indicator">{{ snapshotPage }} / {{ snapshotPageCount }}</span><button class="ghost" type="button" :disabled="snapshotPage >= snapshotPageCount" @click="changeSnapshotPage(1)">{{ t('app.nextPage') }}</button></div>
+            <label class="search-field"><AppIcon name="search" /><input :value="snapshotSearch" :placeholder="t('app.snapshotSearchPlaceholder')" @input="setSnapshotSearch(($event.target as HTMLInputElement).value)" /></label>
+            <div class="pager"><button class="ghost small" type="button" :disabled="snapshotPage <= 1" @click="changeSnapshotPage(-1)">{{ t('app.previousPage') }}</button><span class="page-indicator">{{ snapshotPage }} / {{ snapshotPageCount }}</span><button class="ghost small" type="button" :disabled="snapshotPage >= snapshotPageCount" @click="changeSnapshotPage(1)">{{ t('app.nextPage') }}</button></div>
           </div>
           <div class="snapshot-bulk-actions action-row">
-            <button class="ghost" type="button" :disabled="snapshotDeleteBusy || !filteredSnapshots.length" @click="selectFilteredSnapshots">{{ t('app.selectFilteredSnapshots') }}</button>
-            <button class="ghost" type="button" :disabled="snapshotDeleteBusy || !selectedSnapshotIds.size" @click="selectedSnapshotIds = new Set()">{{ t('app.clearSnapshotSelection') }}</button>
-            <span>{{ t('app.selectedSnapshots', { count: selectedSnapshotIds.size }) }}</span>
-            <button class="ghost danger" type="button" :disabled="snapshotDeleteBusy || pending === 'snapshots' || !selectedSnapshotIds.size" @click="deleteSnapshotSelection()">{{ t('app.deleteSelectedSnapshots') }}</button>
-            <button class="ghost danger" type="button" :disabled="snapshotDeleteBusy || pending === 'snapshots' || !snapshots.length" @click="deleteSnapshotSelection(snapshots.map(item => item.id), true)">{{ t('app.clearRepositorySnapshots') }}</button>
+            <button class="ghost small" type="button" :disabled="snapshotDeleteBusy || !filteredSnapshots.length" @click="selectFilteredSnapshots">{{ t('app.selectFilteredSnapshots') }}</button>
+            <button class="ghost small" type="button" :disabled="snapshotDeleteBusy || !selectedSnapshotIds.size" @click="selectedSnapshotIds = new Set()">{{ t('app.clearSnapshotSelection') }}</button>
+            <span class="muted">{{ t('app.selectedSnapshots', { count: selectedSnapshotIds.size }) }}</span>
+            <div class="toolbar-spacer"></div>
+            <button class="ghost small danger" type="button" :disabled="snapshotDeleteBusy || pending === 'snapshots' || !selectedSnapshotIds.size" @click="deleteSnapshotSelection()">{{ t('app.deleteSelectedSnapshots') }}</button>
+            <button class="ghost small danger" type="button" :disabled="snapshotDeleteBusy || pending === 'snapshots' || !snapshots.length" @click="deleteSnapshotSelection(snapshots.map(item => item.id), true)">{{ t('app.clearRepositorySnapshots') }}</button>
           </div>
           <p class="hint">{{ t('app.snapshotDeletionHint') }}</p>
-          <p v-if="snapshotTaskMessage" class="hint" role="status">{{ snapshotTaskMessage }}</p>
+          <p v-if="snapshotTaskMessage" class="hint task-status" role="status">{{ snapshotTaskMessage }}</p>
           <p v-if="snapshotTaskError" class="warning" role="alert">{{ snapshotTaskError }}</p>
+          <div v-if="pending === 'snapshots' && !snapshots.length" class="skeleton-rows" aria-hidden="true"><span></span><span></span><span></span></div>
           <section class="snapshot-list">
             <article v-for="snapshot in pagedSnapshots" :key="snapshot.id" class="snapshot-row">
               <div class="snapshot-selectable-row">
                 <input type="checkbox" :checked="selectedSnapshotIds.has(snapshot.id)" :disabled="snapshotDeleteBusy" :aria-label="t('app.selectSnapshot', { id: snapshot.shortId || snapshot.id })" @change="toggleSnapshotSelection(snapshot.id)" />
-              <button class="snapshot-row-main" type="button" @click="toggleSnapshotExpanded(snapshot)">
-                <span class="snapshot-id">{{ snapshot.shortId || snapshot.id }}</span>
-                <span>{{ formatDate(snapshot.time) }}</span>
-                <span>{{ snapshot.hostname || '-' }}</span>
-                <span>{{ (snapshot.tags || []).join(', ') || t('app.noTags') }}</span>
-                <span>{{ snapshot.paths[0] || '-' }}</span>
-              </button>
+                <button class="snapshot-row-main" type="button" :aria-expanded="snapshotMatchesExpanded(snapshot)" @click="toggleSnapshotExpanded(snapshot)">
+                  <span class="snapshot-id">{{ snapshot.shortId || snapshot.id }}</span>
+                  <span>{{ formatDate(snapshot.time) }}</span>
+                  <span>{{ snapshot.hostname || '-' }}</span>
+                  <span>{{ (snapshot.tags || []).join(', ') || t('app.noTags') }}</span>
+                  <span>{{ snapshot.paths[0] || '-' }}</span>
+                </button>
               </div>
               <div v-if="snapshotMatchesExpanded(snapshot)" class="snapshot-expanded">
                 <div class="card-head snapshot-card-head">
-                  <div><p class="eyebrow">snapshot</p><h3>{{ snapshot.shortId || snapshot.id }}</h3></div>
-                  <button class="ghost danger" type="button" :disabled="snapshotDeleteBusy || pending === 'snapshots'" @click="deleteSnapshot(snapshot)">{{ t('app.delete') }}</button>
+                  <h3 class="mono">{{ snapshot.shortId || snapshot.id }}</h3>
+                  <button class="ghost small danger" type="button" :disabled="snapshotDeleteBusy || pending === 'snapshots'" @click="deleteSnapshot(snapshot)">{{ t('app.delete') }}</button>
                 </div>
                 <dl class="snapshot-meta">
                   <div><dt>{{ t('app.time') }}</dt><dd>{{ formatDate(snapshot.time) }}</dd></div>

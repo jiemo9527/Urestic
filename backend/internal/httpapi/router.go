@@ -229,6 +229,7 @@ func NewRouter(cfg config.Config, repoStore *repositories.Store, notificationSto
 		protected := api.Group("")
 		protected.Use(s.authRequired())
 		protected.GET("/auth/me", s.currentUser)
+		protected.GET("/bootstrap", s.bootstrap)
 		protected.GET("/system/info", s.systemInfo)
 		protected.GET("/backends", s.backendTemplates)
 		protected.GET("/repositories", s.listRepositories)
@@ -338,7 +339,11 @@ func (s server) currentUser(c *gin.Context) {
 }
 
 func (s server) systemInfo(c *gin.Context) {
-	ok(c, gin.H{
+	ok(c, s.systemInfoData())
+}
+
+func (s server) systemInfoData() gin.H {
+	return gin.H{
 		"name":          "Urestic",
 		"version":       Version,
 		"mode":          "easy-use-for-restic",
@@ -347,7 +352,7 @@ func (s server) systemInfo(c *gin.Context) {
 		"databasePath":  s.cfg.DatabasePath,
 		"authEnabled":   s.auth.Enabled(),
 		"adminUsername": s.auth.Username(),
-	})
+	}
 }
 
 func (s server) rcloneStatus(c *gin.Context) {
@@ -546,12 +551,16 @@ func rcloneSecretKey(key string) bool {
 }
 
 func (s server) backendTemplates(c *gin.Context) {
-	ok(c, gin.H{"items": []gin.H{
+	ok(c, gin.H{"items": backendTemplateItems()})
+}
+
+func backendTemplateItems() []gin.H {
+	return []gin.H{
 		{"id": "r2", "name": "Cloudflare R2", "repoExample": "s3:<r2_s3_api>/<bucket>/<prefix>", "fields": []string{"r2_s3_api", "r2_account_id", "r2_bucket", "r2_prefix", "r2_access_key_id", "r2_secret_access_key"}},
 		{"id": "s3", "name": "S3 Compatible", "repoExample": "s3:<s3_endpoint>/<bucket>/<prefix>", "fields": []string{"s3_endpoint", "s3_region", "s3_bucket", "s3_prefix", "s3_access_key_id", "s3_secret_access_key"}},
 		{"id": "b2", "name": "Backblaze B2", "repoExample": "b2:<bucket>:<prefix>", "fields": []string{"b2_bucket", "b2_prefix", "b2_account_id", "b2_account_key"}},
 		{"id": "rclone", "name": "rclone", "repoExample": "rclone:<remote>:<path>", "fields": []string{}},
-	}})
+	}
 }
 
 func (s server) listRepositories(c *gin.Context) {
@@ -736,11 +745,15 @@ func (s server) deleteSnapshot(c *gin.Context) {
 }
 
 func (s server) notificationTemplates(c *gin.Context) {
-	ok(c, gin.H{"items": []gin.H{
+	ok(c, gin.H{"items": notificationTemplateItems()})
+}
+
+func notificationTemplateItems() []gin.H {
+	return []gin.H{
 		{"type": "telegram", "name": "Telegram Bot", "secretFields": []string{"bot_token"}, "fields": []string{"bot_token", "chat_id"}},
 		{"type": "email", "name": "Email SMTP", "secretFields": []string{"password"}, "fields": []string{"host", "port", "username", "password", "from", "to"}},
 		{"type": "webhook", "name": "Webhook", "secretFields": []string{"token"}, "fields": []string{"url", "token"}},
-	}})
+	}
 }
 
 func (s server) listNotifications(c *gin.Context) {

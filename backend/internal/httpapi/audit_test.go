@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/urestic/urestic/backend/internal/applog"
@@ -68,6 +69,37 @@ func TestAuditHistorySurvivesReopenAndDoesNotPersistSecrets(t *testing.T) {
 		t.Fatal("missing session cookie")
 	}
 	request("POST", "/api/v1/repositories", `{"name":"测试仓库","backend":"s3","repoUrl":"s3:https://example.invalid/fixture-private-bucket","password":"fixture-repository-password","variables":{"s3_endpoint":"https://example.invalid","s3_access_key_id":"fixture-access-key","s3_secret_access_key":"fixture-storage-secret"}}`, cookies[0], 201)
+
+	// One-request first screen: requires login, carries lists, masks secrets
+	// and never waits for restic (no overview has been built yet).
+	request("GET", "/api/v1/bootstrap", "", nil, 401)
+	started := time.Now()
+	boot := request("GET", "/api/v1/bootstrap", "", cookies[0], 200)
+	if time.Since(started) > 2*time.Second {
+		t.Fatal("bootstrap must not wait for the overview build")
+	}
+	var bootBody struct {
+		Data struct {
+			User         struct{ Username string }
+			System       struct{ Version string }
+			Repositories []struct{ Name string }
+			Storages     []struct{ Name string }
+			Backends     []struct{ ID string }
+			Insights     *insightSummary
+		}
+	}
+	if err := json.Unmarshal(boot.Body.Bytes(), &bootBody); err != nil {
+		t.Fatal(err)
+	}
+	if bootBody.Data.User.Username != "admin" || len(bootBody.Data.Repositories) != 1 || len(bootBody.Data.Storages) != 1 || len(bootBody.Data.Backends) == 0 {
+		t.Fatalf("bootstrap payload incomplete: %s", boot.Body.String())
+	}
+	if strings.Contains(boot.Body.String(), "fixture-storage-secret") || strings.Contains(boot.Body.String(), "fixture-repository-password") {
+		t.Fatal("bootstrap exposed a secret")
+	}
+	if boot.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("bootstrap must not be cached")
+	}
 	closeDB()
 	closeDB = open()
 

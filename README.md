@@ -93,7 +93,7 @@ printf '%s' 'new-strong-password' | docker compose exec -T urestic urestic reset
 
 1. 登录 Web UI。
 2. 进入“存储对象”，添加云存储账号凭证（R2 的 account id / access key / secret，B2 的 account id / key，S3 的 endpoint / key）。同一类型可以添加多个，例如不同的 Cloudflare 账号。
-3. 进入“仓库管理”，新增 restic 仓库：选择存储对象，填写 repository URL、restic password 和桶/前缀，不需要再输入云存储密钥。rclone 仓库使用 rclone.conf，不需要存储对象。
+3. 进入“仓库管理”，点击右上角“新建仓库”，在侧边抽屉中选择存储对象，填写 repository URL、restic password 和桶/前缀，不需要再输入云存储密钥。rclone 仓库使用 rclone.conf，不需要存储对象。已创建的仓库可在“卡片 / 列表”两种视图间切换（选择会记住），并可按名称、地址、存储对象搜索或按类型筛选；双击卡片或行直接打开快照。
 4. 点击“检测”或“检测全部”确认仓库和凭据可用。
 5. 进入“通知插入”，按需添加 Telegram、Email 或 Webhook。
 6. 进入“脚本管理”，选择仓库、脚本类型、备份源、tag、保留策略和通知渠道。备份源目录必填，每项须为绝对路径（如 `/var/www`、`D:\data`、`\\nas\share`），不接受相对路径、`~`、`..` 路径段或换行等控制字符；前后端都会校验。
@@ -116,6 +116,7 @@ printf '%s' 'new-strong-password' | docker compose exec -T urestic urestic reset
 - 占用来自 `restic stats --mode raw-data --no-lock`，只读仓库索引、不下载备份数据，表示去重和压缩后实际存放在云存储的字节数。云厂商控制台的数字可能因未 prune 的数据、元数据或计费延迟略有不同。
 - 各仓库并发查询（最多 4 个），单仓库超时 2 分钟；某个仓库失败不影响其他仓库显示。
 - 页面打开或刷新时立即返回上一次的统计结果，不等待 restic；结果超过 5 分钟或仓库有变化（删除快照、增删改仓库、导入恢复包）时在后台重新统计，页面显示“后台更新中…”并在完成后自动更新。占用结果缓存 30 分钟。服务启动后会在后台预先统计一次。点击“重新统计”会等待最新结果。
+- 首屏只发一个请求 `GET /api/v1/bootstrap`（仓库、存储对象、通知、模板、版本和已缓存的总览一次返回），脚本列表随后在后台加载，rclone 状态只在打开设置的 rclone 页时读取。同一标签页内刷新会先显示上次的首屏数据（存于 sessionStorage，只含 API 已脱敏的内容，退出登录即清除），再用新数据替换。
 - 查询快照使用 `--no-lock`，restic 元数据缓存保存在 `/app/data/restic-cache`（可用 `URESTIC_RESTIC_CACHE_DIR` 修改），容器重建后不必重新下载索引。
 - 超过过期阈值没有新快照的仓库、主机和标签会标红。默认阈值 48 小时，可在“设置 → 过期阈值”修改，也可以为每周备份的仓库单独设置更长阈值；同一主机出现在多个仓库时取最宽松的阈值。阈值随恢复包迁移（按仓库名对应）。
 

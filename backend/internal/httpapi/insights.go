@@ -166,26 +166,43 @@ func (s server) warmInsights() {
 	s.insight.mu.Unlock()
 }
 
-func (s server) insights(c *gin.Context) {
-	refresh := c.Query("refresh") == "1"
-	ip := clientIP(c)
-	build := func(ctx context.Context) (insightSummary, error) { return s.buildInsights(ctx, ip) }
+func (s server) insightBuilder(ip string) func(context.Context) (insightSummary, error) {
 	if s.insightBuild != nil {
-		build = s.insightBuild
+		return s.insightBuild
 	}
+	return func(ctx context.Context) (insightSummary, error) { return s.buildInsights(ctx, ip) }
+}
+
+// cachedInsights never waits for restic: it returns the last overview (and
+// starts a background rebuild when it is stale), or nil when nothing has been
+// built yet; the caller then decides whether to build and wait.
+func (s server) cachedInsights(build func(context.Context) (insightSummary, error)) *insightSummary {
 	cache := s.insight
 	cache.mu.Lock()
-	if cache.summary != nil && !refresh {
-		if cache.dirty || time.Since(cache.at) >= insightCacheTTL {
-			cache.startRefreshLocked(build)
-		}
-		summary := *cache.summary
-		summary.Cached = true
-		summary.Refreshing = cache.inflight != nil
-		cache.mu.Unlock()
-		ok(c, summary)
-		return
+	defer cache.mu.Unlock()
+	if cache.summary == nil {
+		return nil
 	}
+	if cache.dirty || time.Since(cache.at) >= insightCacheTTL {
+		cache.startRefreshLocked(build)
+	}
+	summary := *cache.summary
+	summary.Cached = true
+	summary.Refreshing = cache.inflight != nil
+	return &summary
+}
+
+func (s server) insights(c *gin.Context) {
+	refresh := c.Query("refresh") == "1"
+	build := s.insightBuilder(clientIP(c))
+	cache := s.insight
+	if !refresh {
+		if summary := s.cachedInsights(build); summary != nil {
+			ok(c, *summary)
+			return
+		}
+	}
+	cache.mu.Lock()
 	if refresh && cache.inflight == nil {
 		cache.dirty = true
 	}

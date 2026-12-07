@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { routeApi } from './api-fixture.js'
 
 const timestamp = '2026-12-02T11:00:00Z'
 const failure = { id: 103, time: timestamp, category: 'snapshot', action: 'delete_snapshots', status: 'failed', ip: '198.51.100.7', message: 'job_id="job-fixture" stage="prune" forgotten="true"' }
@@ -9,7 +10,7 @@ test('audit history filters server-side and pages without offering deletion', as
   const errors = []
   let sessionExpired = false
   page.on('pageerror', error => errors.push(error.message))
-  await page.route('**/api/v1/**', async route => {
+  await routeApi(page, async route => {
     const url = new URL(route.request().url())
     let data = { items: [] }
     if (url.pathname.endsWith('/auth/me')) data = { username: 'fixture' }

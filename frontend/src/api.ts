@@ -358,6 +358,23 @@ export async function getCurrentUser(): Promise<AuthUser> {
   return request<AuthUser>('/api/v1/auth/me')
 }
 
+// Everything the first screen needs in one round trip. `insights` is null until
+// the server has built an overview once; then fetch /insights.
+export interface BootstrapData {
+  user: AuthUser
+  system: SystemInfo
+  backends: BackendTemplate[]
+  notificationTemplates: NotificationTemplate[]
+  repositories: Repository[]
+  storages: StorageProfile[]
+  notifications: NotificationChannel[]
+  insights: InsightSummary | null
+}
+
+export async function getBootstrap(): Promise<BootstrapData> {
+  return request<BootstrapData>('/api/v1/bootstrap')
+}
+
 export async function getSystemInfo(): Promise<SystemInfo> {
   return request<SystemInfo>('/api/v1/system/info')
 }

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { routeApi } from './api-fixture.js'
 
 const browserErrors = new WeakMap()
 test.beforeEach(async ({ page }) => {
@@ -23,7 +24,7 @@ async function setup(page) {
     repositories: [{ id: 'repo-1', name: 'app', backend: 'r2', storageId: 'st-1', repoUrl: 's3:x/<bucket>', variables: { r2_bucket: 'bkt' }, secretFields: [], description: '' }],
     posts: []
   }
-  await page.route('**/api/v1/**', async route => {
+  await routeApi(page, async route => {
     const request = route.request()
     const path = new URL(request.url()).pathname
     const method = request.method()
@@ -61,21 +62,24 @@ test('storage objects hold credentials and repositories only pick one', async ({
   await expect(card.getByRole('button', { name: '删除' })).toBeDisabled()
 
   // Second Cloudflare account of the same type.
+  await page.getByRole('button', { name: '新建存储对象' }).click()
   await page.getByLabel('存储对象名称').fill('cf-second')
   await page.getByLabel('r2_account_id').fill('acc2')
   await page.getByLabel('r2_access_key_id').fill('id-2')
   await page.getByLabel('r2_secret_access_key').fill('fixture-secret')
   await page.getByRole('button', { name: '保存', exact: true }).click()
   await expect(page.getByText('存储对象已保存。')).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
   expect(state.posts.at(-1).body).toMatchObject({ name: 'cf-second', backend: 'r2', variables: { r2_account_id: 'acc2', r2_secret_access_key: 'fixture-secret' } })
   await expect(page.locator('.repo-card').filter({ hasText: 'cf-second' })).toBeVisible()
 
   // Repository form: no credential inputs, only storage selection + bucket/prefix.
   await page.goto('/repositories')
+  await expect(page.locator('.repo-card').filter({ hasText: 'app' })).toContainText('存储对象 · cf-main')
+  await page.getByRole('button', { name: '新建仓库' }).click()
   await expect(page.getByLabel('r2_secret_access_key')).toHaveCount(0)
   await expect(page.getByLabel('r2_access_key_id')).toHaveCount(0)
   await expect(page.getByLabel('r2_bucket')).toBeVisible()
-  await expect(page.locator('.repo-card').filter({ hasText: 'app' })).toContainText('存储对象 · cf-main')
   const select = page.getByLabel('存储对象', { exact: true })
   await select.selectOption({ label: 'cf-second' })
   await page.getByLabel('仓库名称').fill('new-repo')
@@ -83,11 +87,13 @@ test('storage objects hold credentials and repositories only pick one', async ({
   await page.getByLabel('restic 仓库密码').fill('repo-pass')
   await page.getByLabel('r2_bucket').fill('bucket-2')
   await page.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
   const posted = state.posts.find((item) => item.path.endsWith('/repositories')).body
   expect(posted.storageId).toBe('st-2')
   expect(posted.variables).toEqual({ r2_bucket: 'bucket-2' })
 
   // B2 has no storage yet: the picker says so.
+  await page.getByRole('button', { name: '新建仓库' }).click()
   await page.getByLabel('后端', { exact: true }).selectOption('b2')
   await expect(select.locator('option').first()).toHaveText('该类型还没有存储对象，请先添加')
 })
