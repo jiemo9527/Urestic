@@ -74,6 +74,16 @@ func migrate(database *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_audit_events_created_at ON audit_events(created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_events_login_failures ON audit_events(id) WHERE action = 'login' AND status = 'failed'`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_events_other ON audit_events(id) WHERE NOT (action = 'login' AND status = 'failed')`,
+		`CREATE TABLE IF NOT EXISTS storage_profiles (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL UNIQUE,
+			backend TEXT NOT NULL,
+			variables_json TEXT NOT NULL DEFAULT '{}',
+			secret_fields_json TEXT NOT NULL DEFAULT '[]',
+			description TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
 		`CREATE TABLE IF NOT EXISTS saved_scripts (
 			id TEXT PRIMARY KEY,
 			repository_id TEXT NOT NULL DEFAULT '',
@@ -91,7 +101,10 @@ func migrate(database *sql.DB) error {
 	}
 
 	// CREATE TABLE IF NOT EXISTS never adds columns to an existing table.
-	return addColumnIfMissing(database, "audit_events", "ip", `ALTER TABLE audit_events ADD COLUMN ip TEXT NOT NULL DEFAULT ''`)
+	if err := addColumnIfMissing(database, "audit_events", "ip", `ALTER TABLE audit_events ADD COLUMN ip TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	return addColumnIfMissing(database, "backup_repositories", "storage_id", `ALTER TABLE backup_repositories ADD COLUMN storage_id TEXT NOT NULL DEFAULT ''`)
 }
 
 func addColumnIfMissing(database *sql.DB, table, column, statement string) error {

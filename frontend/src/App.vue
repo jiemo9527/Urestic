@@ -18,6 +18,11 @@ import {
   getInsights,
   getStaleSettings,
   saveStaleSettings,
+  listStorages,
+  createStorage,
+  updateStorage,
+  removeStorage,
+  type StorageProfile,
   type StaleSettings,
   getRcloneStatus,
   getSystemInfo,
@@ -61,7 +66,7 @@ import {
 } from './api'
 import { legacyScriptInput, readLegacyFiles, readSavedScripts, scriptInput, type SavedGeneratedFile, type SavedScript } from './savedScripts'
 
-type View = 'dashboard' | 'repositories' | 'builder' | 'notifications' | 'settings'
+type View = 'dashboard' | 'storages' | 'repositories' | 'builder' | 'notifications' | 'settings'
 type Theme = 'dark' | 'light'
 type SettingSection = 'system' | 'freshness' | 'rclone' | 'recovery' | 'password' | 'logs'
 type RepositoryCheck = { status: 'valid' | 'invalid' | 'checking'; message: string; count?: number; checkedAt?: string }
@@ -129,6 +134,22 @@ const loginForm = reactive({ username: 'admin', password: '' })
 const editingRepository = ref<Repository | null>(null)
 const repositoryNameInput = ref<HTMLInputElement | null>(null)
 const repositoryForm = reactive(emptyRepositoryForm())
+const storages = ref<StorageProfile[]>([])
+const editingStorage = ref<StorageProfile | null>(null)
+const storageForm = reactive(emptyStorageForm())
+const storageNameInput = ref<HTMLInputElement | null>(null)
+// Account-level fields live on storage objects; repositories keep bucket/prefix.
+const storageAccountFields: Record<string, string[]> = {
+  r2: ['r2_account_id', 'r2_s3_api', 'r2_access_key_id', 'r2_secret_access_key'],
+  s3: ['s3_endpoint', 's3_region', 's3_access_key_id', 's3_secret_access_key'],
+  b2: ['b2_account_id', 'b2_account_key']
+}
+const storageSecretFields = ['r2_secret_access_key', 's3_secret_access_key', 'b2_account_key']
+const storageBackends = computed(() => backends.value.filter((item) => item.id in storageAccountFields))
+const repositoryStorageOptions = computed(() => storages.value.filter((item) => item.backend === repositoryForm.backend))
+const repositoryUsesStorage = computed(() => repositoryForm.backend in storageAccountFields)
+const repositoryFieldsForForm = computed(() => (activeBackend.value?.fields || []).filter((field) => !(storageAccountFields[repositoryForm.backend] || []).includes(field)))
+const storageNames = computed(() => new Map(storages.value.map((item) => [item.id, item.name])))
 const keepRepositoryCredentials = computed(() => editingRepository.value?.backend === repositoryForm.backend)
 const defaultBuilderForm = {
   repositoryId: '',
@@ -185,6 +206,7 @@ const passwordForm = reactive({ currentPassword: '', newPassword: '', confirmPas
 
 const menuItems: Array<{ key: View; labelKey: string }> = [
   { key: 'dashboard', labelKey: 'dashboard' },
+  { key: 'storages', labelKey: 'storages' },
   { key: 'repositories', labelKey: 'repositories' },
   { key: 'builder', labelKey: 'builder' },
   { key: 'notifications', labelKey: 'notifications' },
@@ -281,6 +303,8 @@ function routeToView(path: string): View {
     case '/overview':
     case '/':
       return 'dashboard'
+    case '/storages':
+      return 'storages'
     case '/repositories':
       return 'repositories'
     case '/scripts':
@@ -296,6 +320,8 @@ function routeToView(path: string): View {
 
 function viewPath(view: View) {
   switch (view) {
+    case 'storages':
+      return '/storages'
     case 'repositories':
       return '/repositories'
     case 'builder':
@@ -628,15 +654,18 @@ async function logout() {
 async function loadData() {
   loading.value = true
   try {
-    const [info, rclone, rcloneRemoteItems, backendItems, repositoryItems, notificationTemplateItems, notificationItems] = await Promise.all([
+    const [info, rclone, rcloneRemoteItems, backendItems, repositoryItems, notificationTemplateItems, notificationItems, storageItems] = await Promise.all([
       getSystemInfo(),
       getRcloneStatus(),
       listRcloneRemotes(),
       listBackends(),
       listRepositories(),
       listNotificationTemplates(),
-      listNotifications()
+      listNotifications(),
+      listStorages()
     ])
+    storages.value = storageItems
+    if (!editingRepository.value && !repositoryForm.storageId) repositoryForm.storageId = defaultStorageId(repositoryForm.backend)
     systemInfo.value = info
     rcloneStatus.value = rclone
     rcloneRemotes.value = rcloneRemoteItems
@@ -783,7 +812,74 @@ async function refresh() {
 }
 
 function emptyRepositoryForm(backend = 'r2') {
-  return { name: '', backend, repoUrl: '', password: '', description: '', variables: {} as Record<string, string> }
+  return { name: '', backend, storageId: '', repoUrl: '', password: '', description: '', variables: {} as Record<string, string> }
+}
+
+function emptyStorageForm(backend = 'r2') {
+  return { name: '', backend, description: '', variables: {} as Record<string, string> }
+}
+
+// The only storage of the chosen type is preselected; with several the user picks.
+function defaultStorageId(backend: string) {
+  const options = storages.value.filter((item) => item.backend === backend)
+  return options.length === 1 ? options[0].id : ''
+}
+
+function editStorage(item: StorageProfile) {
+  editingStorage.value = item
+  Object.assign(storageForm, emptyStorageForm(item.backend), {
+    name: item.name, description: item.description,
+    variables: Object.fromEntries(Object.entries(item.variables).filter(([key]) => !storageSecretFields.includes(key)))
+  })
+  feedback.value = ''
+  errorMessage.value = ''
+  void nextTick(() => storageNameInput.value?.focus())
+}
+
+function resetStorageForm() {
+  editingStorage.value = null
+  Object.assign(storageForm, emptyStorageForm())
+}
+
+function changeStorageBackend(backend: string) {
+  storageForm.backend = backend
+  storageForm.variables = {}
+}
+
+async function submitStorage() {
+  if (pending.value === 'storage') return
+  pending.value = 'storage'
+  errorMessage.value = ''
+  feedback.value = ''
+  try {
+    const id = editingStorage.value?.id
+    const payload = { ...storageForm, variables: { ...storageForm.variables } }
+    const saved = id ? await updateStorage(id, payload) : await createStorage(payload)
+    storages.value = id ? storages.value.map((item) => item.id === id ? saved : item) : [...storages.value, saved]
+    if (!repositoryForm.storageId && saved.backend === repositoryForm.backend) repositoryForm.storageId = saved.id
+    resetStorageForm()
+    feedback.value = t('app.storageSaved')
+    if (id) void refreshInsights(true)
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    pending.value = ''
+  }
+}
+
+async function deleteStorage(item: StorageProfile) {
+  if (item.repositoryCount > 0) {
+    errorMessage.value = t('app.storageInUse', { count: item.repositoryCount })
+    return
+  }
+  if (!window.confirm(t('app.confirmDeleteStorage', { name: item.name }))) return
+  try {
+    await removeStorage(item.id)
+    storages.value = storages.value.filter((storage) => storage.id !== item.id)
+    if (editingStorage.value?.id === item.id) resetStorageForm()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : String(error)
+  }
 }
 
 function editableRepositoryVariables(item: Repository) {
@@ -793,7 +889,7 @@ function editableRepositoryVariables(item: Repository) {
 function editRepository(item: Repository) {
   editingRepository.value = item
   Object.assign(repositoryForm, emptyRepositoryForm(item.backend), {
-    name: item.name, repoUrl: item.repoUrl, description: item.description,
+    name: item.name, repoUrl: item.repoUrl, description: item.description, storageId: item.storageId || '',
     variables: editableRepositoryVariables(item)
   })
   feedback.value = ''
@@ -803,12 +899,13 @@ function editRepository(item: Repository) {
 
 function resetRepositoryForm() {
   editingRepository.value = null
-  Object.assign(repositoryForm, emptyRepositoryForm())
+  Object.assign(repositoryForm, emptyRepositoryForm(), { storageId: defaultStorageId('r2') })
 }
 
 function changeRepositoryBackend(backend: string) {
   repositoryForm.backend = backend
   repositoryForm.variables = keepRepositoryCredentials.value && editingRepository.value ? editableRepositoryVariables(editingRepository.value) : {}
+  repositoryForm.storageId = keepRepositoryCredentials.value && editingRepository.value ? editingRepository.value.storageId || '' : defaultStorageId(backend)
   repositoryForm.password = ''
 }
 
@@ -1598,6 +1695,46 @@ onUnmounted(() => {
         </div>
       </section>
 
+      <section v-if="activeView === 'storages'" class="repositories-page">
+        <form class="card repository-form" aria-labelledby="storage-form-title" @submit.prevent="submitStorage">
+          <div class="section-title"><p class="eyebrow">storage</p><h2 id="storage-form-title">{{ editingStorage ? t('app.editStorage') : t('app.newStorage') }}</h2><p>{{ t('app.storageFormHint') }}</p></div>
+          <label>{{ t('app.storageName') }}<input ref="storageNameInput" v-model="storageForm.name" required maxlength="80" placeholder="cloudflare-main" /></label>
+          <div class="field-stack"><label for="storage-backend">{{ t('app.backend') }}</label>
+            <select id="storage-backend" :value="storageForm.backend" :disabled="pending === 'storage' || (editingStorage?.repositoryCount || 0) > 0" @change="changeStorageBackend(($event.target as HTMLSelectElement).value)">
+              <option v-for="backend in storageBackends" :key="backend.id" :value="backend.id">{{ backend.name }}</option>
+            </select>
+          </div>
+          <div class="variable-box">
+            <label v-for="field in storageAccountFields[storageForm.backend] || []" :key="field">{{ field }}<input v-model="storageForm.variables[field]" :type="storageSecretFields.includes(field) ? 'password' : 'text'" :autocomplete="storageSecretFields.includes(field) ? 'new-password' : 'off'" :placeholder="editingStorage && storageSecretFields.includes(field) ? t('app.keepSecretPlaceholder') : ''" /></label>
+          </div>
+          <p v-if="editingStorage" class="hint">{{ t('app.storageEditHint') }}</p>
+          <label>{{ t('app.description') }}<textarea v-model="storageForm.description" rows="2" maxlength="500"></textarea></label>
+          <div class="action-row">
+            <button class="primary" type="submit" :disabled="pending === 'storage'">{{ editingStorage ? t('app.saveChanges') : t('app.save') }}</button>
+            <button v-if="editingStorage" class="ghost" type="button" :disabled="pending === 'storage'" @click="resetStorageForm">{{ t('app.cancelEdit') }}</button>
+          </div>
+        </form>
+        <section class="repo-list">
+          <div class="section-toolbar"><div><p class="eyebrow">saved</p><h2>{{ t('app.savedStorages') }}</h2><p class="hint">{{ t('app.savedStoragesHint') }}</p></div></div>
+          <div class="repo-grid">
+            <article v-for="item in storages" :key="item.id" class="repo-card">
+              <div class="card-head"><span :class="['backend-badge', backendClass(item.backend)]">{{ item.backend }}</span></div>
+              <h3>{{ item.name }}</h3>
+              <dl class="repo-usage">
+                <div v-for="(value, key) in item.variables" :key="key"><dt>{{ key }}</dt><dd>{{ value }}</dd></div>
+                <div><dt>{{ t('app.usedByRepositories') }}</dt><dd>{{ item.repositoryCount }}</dd></div>
+              </dl>
+              <p v-if="item.description" class="muted">{{ item.description }}</p>
+              <div class="card-actions">
+                <button class="ghost" type="button" :disabled="pending === 'storage'" @click="editStorage(item)">{{ t('app.edit') }}</button>
+                <button class="ghost" type="button" :disabled="pending === 'storage' || item.repositoryCount > 0" :title="item.repositoryCount > 0 ? t('app.storageInUse', { count: item.repositoryCount }) : ''" @click="deleteStorage(item)">{{ t('app.delete') }}</button>
+              </div>
+            </article>
+            <p v-if="storages.length === 0" class="empty-state">{{ t('app.noStorages') }}</p>
+          </div>
+        </section>
+      </section>
+
       <section v-if="activeView === 'repositories'" class="repositories-page">
         <form class="card repository-form" aria-labelledby="repository-form-title" @submit.prevent="submitRepository">
           <div class="section-title"><p class="eyebrow">backend</p><h2 id="repository-form-title">{{ editingRepository ? t('app.editRepository') : t('app.newRepository') }}</h2></div>
@@ -1607,12 +1744,19 @@ onUnmounted(() => {
               <option v-for="backend in backends" :key="backend.id" :value="backend.id">{{ backend.name }}</option>
             </select>
           </div>
+          <div v-if="repositoryUsesStorage" class="field-stack"><label for="repository-storage">{{ t('app.storageObject') }}</label>
+            <select id="repository-storage" v-model="repositoryForm.storageId" :required="!editingRepository">
+              <option value="" disabled>{{ repositoryStorageOptions.length ? t('app.selectStorage') : t('app.noStorageForBackend') }}</option>
+              <option v-for="item in repositoryStorageOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
+            </select>
+            <p class="hint">{{ t('app.storageObjectHint') }} <button class="link-button" type="button" @click="go('storages')">{{ t('app.manageStorages') }}</button></p>
+          </div>
           <label>{{ t('app.repoUrl') }}<input v-model="repositoryForm.repoUrl" required /></label>
           <p v-if="activeBackend" class="hint">{{ t('app.repoUrlExamplePrefix') }}{{ activeBackend.repoExample }}{{ t('app.repoUrlExampleSuffix') }} <code>&lt;r2_s3_api&gt;</code>, <code>&lt;bucket&gt;</code>, <code>&lt;prefix&gt;</code>.</p>
           <label>{{ t('app.resticPassword') }}<input v-model="repositoryForm.password" :required="!keepRepositoryCredentials" type="password" autocomplete="new-password" /></label>
           <p v-if="editingRepository" class="hint">{{ t(keepRepositoryCredentials ? 'app.keepRepositoryCredentials' : 'app.changeRepositoryBackendHint') }}</p>
-          <div v-if="activeBackend?.fields.length" class="variable-box">
-            <label v-for="field in activeBackend.fields" :key="field">{{ field }}<input v-model="repositoryForm.variables[field]" :type="field.includes('secret') || field.includes('key') ? 'password' : 'text'" /></label>
+          <div v-if="repositoryFieldsForForm.length" class="variable-box">
+            <label v-for="field in repositoryFieldsForForm" :key="field">{{ field }}<input v-model="repositoryForm.variables[field]" type="text" /></label>
           </div>
           <label>{{ t('app.description') }}<textarea v-model="repositoryForm.description" rows="3"></textarea></label>
           <div class="action-row">
@@ -1633,6 +1777,7 @@ onUnmounted(() => {
               </div>
               <h3>{{ repository.name }}</h3>
               <p class="repo-url">{{ repository.repoUrl }}</p>
+              <p v-if="repository.storageId" class="muted repo-storage">{{ t('app.storageObject') }} · {{ storageNames.get(repository.storageId) || '-' }}</p>
               <p :class="['check-line', checkClass(repository)]">{{ checkText(repository) }}</p>
               <dl v-if="repositoryInsights.get(repository.id)" class="repo-usage">
                 <div><dt>{{ t('app.storedSize') }}</dt><dd>{{ usageText(repositoryInsights.get(repository.id)!) }}</dd></div>

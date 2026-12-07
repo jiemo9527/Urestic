@@ -19,6 +19,7 @@ import (
 	"github.com/urestic/urestic/backend/internal/scripts"
 	"github.com/urestic/urestic/backend/internal/secrets"
 	"github.com/urestic/urestic/backend/internal/settings"
+	"github.com/urestic/urestic/backend/internal/storage"
 )
 
 func main() {
@@ -43,13 +44,21 @@ func main() {
 	}
 
 	repositoryStore := repositories.NewStore(database)
+	storageStore := storage.NewStore(database)
+	// Move credentials of repositories saved before storage objects existed
+	// into shared storage objects. One transaction: all or nothing.
+	if migrated, err := storageStore.MigrateRepositories(context.Background(), secretManager); err != nil {
+		log.Fatalf("failed to migrate repository credentials to storage objects: %v", err)
+	} else if migrated.Repositories > 0 {
+		log.Printf("storage migration: %d repositories linked, %d storage objects created, %d reused", migrated.Repositories, migrated.Created, migrated.Reused)
+	}
 	notificationStore := notifications.NewStore(database)
 	settingsStore := settings.NewStore(database)
 	audit := applog.NewStore(database)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go audit.Maintain(ctx)
-	router := httpapi.NewRouter(cfg, repositoryStore, notificationStore, settingsStore, secretManager, authManager, audit, scripts.NewStore(database, secretManager))
+	router := httpapi.NewRouter(cfg, repositoryStore, notificationStore, settingsStore, secretManager, authManager, audit, scripts.NewStore(database, secretManager), storageStore)
 
 	log.Printf("starting urestic on %s", cfg.Addr)
 	if err := router.Run(cfg.Addr); err != nil {

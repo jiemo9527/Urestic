@@ -18,6 +18,7 @@ import (
 	"github.com/urestic/urestic/backend/internal/scripts"
 	"github.com/urestic/urestic/backend/internal/secrets"
 	"github.com/urestic/urestic/backend/internal/settings"
+	"github.com/urestic/urestic/backend/internal/storage"
 )
 
 func TestAuditHistorySurvivesReopenAndDoesNotPersistSecrets(t *testing.T) {
@@ -37,7 +38,7 @@ func TestAuditHistorySurvivesReopenAndDoesNotPersistSecrets(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		router = NewRouter(cfg, repositories.NewStore(database), notifications.NewStore(database), settings.NewStore(database), secretManager, authManager, applog.NewStore(database), scripts.NewStore(database, secretManager))
+		router = NewRouter(cfg, repositories.NewStore(database), notifications.NewStore(database), settings.NewStore(database), secretManager, authManager, applog.NewStore(database), scripts.NewStore(database, secretManager), storage.NewStore(database))
 		return func() { _ = database.Close() }
 	}
 	request := func(method, path, body string, cookie *http.Cookie, wantStatus int) *httptest.ResponseRecorder {
@@ -66,7 +67,7 @@ func TestAuditHistorySurvivesReopenAndDoesNotPersistSecrets(t *testing.T) {
 	if len(cookies) != 1 {
 		t.Fatal("missing session cookie")
 	}
-	request("POST", "/api/v1/repositories", `{"name":"测试仓库","backend":"s3","repoUrl":"s3:https://example.invalid/fixture-private-bucket","password":"fixture-repository-password","variables":{"AWS_ACCESS_KEY_ID":"fixture-access-key","AWS_SECRET_ACCESS_KEY":"fixture-storage-secret"}}`, cookies[0], 201)
+	request("POST", "/api/v1/repositories", `{"name":"测试仓库","backend":"s3","repoUrl":"s3:https://example.invalid/fixture-private-bucket","password":"fixture-repository-password","variables":{"s3_endpoint":"https://example.invalid","s3_access_key_id":"fixture-access-key","s3_secret_access_key":"fixture-storage-secret"}}`, cookies[0], 201)
 	closeDB()
 	closeDB = open()
 

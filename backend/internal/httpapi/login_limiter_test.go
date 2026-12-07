@@ -18,6 +18,7 @@ import (
 	"github.com/urestic/urestic/backend/internal/scripts"
 	"github.com/urestic/urestic/backend/internal/secrets"
 	"github.com/urestic/urestic/backend/internal/settings"
+	"github.com/urestic/urestic/backend/internal/storage"
 )
 
 func TestLoginLimiterLocksOutAfterFreeTriesAndResetsOnSuccess(t *testing.T) {
@@ -130,7 +131,7 @@ func newAuthFixture(t *testing.T) authFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	router := NewRouter(cfg, repositories.NewStore(database), notifications.NewStore(database), settings.NewStore(database), secretManager, authManager, applog.NewStore(database), scripts.NewStore(database, secretManager))
+	router := NewRouter(cfg, repositories.NewStore(database), notifications.NewStore(database), settings.NewStore(database), secretManager, authManager, applog.NewStore(database), scripts.NewStore(database, secretManager), storage.NewStore(database))
 	return authFixture{router: router, password: cfg.AdminPassword}
 }
 

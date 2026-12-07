@@ -57,7 +57,8 @@ test('saved repository edits in place with blank protected inputs and a working 
   await edit.click()
   await expect(page.getByRole('heading', { name: '修改仓库' })).toBeVisible()
   await expect(page.getByLabel('r2_bucket')).toHaveValue('fixture')
-  await expect(page.getByLabel('r2_secret_access_key')).toHaveValue('')
+  // Account credentials now live on storage objects, not on the repository form.
+  await expect(page.getByLabel('r2_secret_access_key')).toHaveCount(0)
   const form = page.locator('.repository-form')
   await expect(form.locator('input[type=password]').first()).toHaveValue('')
   await form.locator('input').first().fill('discard me')

@@ -21,6 +21,7 @@ type Repository struct {
 	Backend            string            `json:"backend"`
 	RepoURL            string            `json:"repoUrl"`
 	PasswordCiphertext string            `json:"-"`
+	StorageID          string            `json:"storageId"`
 	Variables          map[string]string `json:"variables"`
 	SecretFields       []string          `json:"secretFields"`
 	Description        string            `json:"description"`
@@ -33,6 +34,7 @@ type Params struct {
 	Backend            string
 	RepoURL            string
 	PasswordCiphertext string
+	StorageID          string
 	Variables          map[string]string
 	SecretFields       []string
 	Description        string
@@ -47,7 +49,7 @@ func NewStore(db *sql.DB) *Store {
 }
 
 func (s *Store) List(ctx context.Context) ([]Repository, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name, backend, repo_url, password_ciphertext, variables_json, secret_fields_json, description, created_at, updated_at FROM backup_repositories ORDER BY created_at DESC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name, backend, repo_url, password_ciphertext, storage_id, variables_json, secret_fields_json, description, created_at, updated_at FROM backup_repositories ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +76,7 @@ func (s *Store) Get(ctx context.Context, id string) (Repository, error) {
 }
 
 func (s *Store) GetPrivate(ctx context.Context, id string) (Repository, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id, name, backend, repo_url, password_ciphertext, variables_json, secret_fields_json, description, created_at, updated_at FROM backup_repositories WHERE id = ?`, id)
+	row := s.db.QueryRowContext(ctx, `SELECT id, name, backend, repo_url, password_ciphertext, storage_id, variables_json, secret_fields_json, description, created_at, updated_at FROM backup_repositories WHERE id = ?`, id)
 	item, err := scanRepository(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Repository{}, ErrNotFound
@@ -105,8 +107,8 @@ func (s *Store) Create(ctx context.Context, params Params) (Repository, error) {
 		return Repository{}, err
 	}
 
-	_, err = s.db.ExecContext(ctx, `INSERT INTO backup_repositories (id, name, backend, repo_url, password_ciphertext, variables_json, secret_fields_json, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, params.Name, params.Backend, params.RepoURL, params.PasswordCiphertext, string(variablesJSON), string(secretFieldsJSON), params.Description, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
+	_, err = s.db.ExecContext(ctx, `INSERT INTO backup_repositories (id, name, backend, repo_url, password_ciphertext, storage_id, variables_json, secret_fields_json, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, params.Name, params.Backend, params.RepoURL, params.PasswordCiphertext, params.StorageID, string(variablesJSON), string(secretFieldsJSON), params.Description, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
 	if err != nil {
 		return Repository{}, err
 	}
@@ -136,8 +138,8 @@ func (s *Store) Update(ctx context.Context, id string, params Params) (Repositor
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
-	_, err = s.db.ExecContext(ctx, `UPDATE backup_repositories SET name = ?, backend = ?, repo_url = ?, password_ciphertext = ?, variables_json = ?, secret_fields_json = ?, description = ?, updated_at = ? WHERE id = ?`,
-		params.Name, params.Backend, params.RepoURL, params.PasswordCiphertext, string(variablesJSON), string(secretFieldsJSON), params.Description, now, id)
+	_, err = s.db.ExecContext(ctx, `UPDATE backup_repositories SET name = ?, backend = ?, repo_url = ?, password_ciphertext = ?, storage_id = ?, variables_json = ?, secret_fields_json = ?, description = ?, updated_at = ? WHERE id = ?`,
+		params.Name, params.Backend, params.RepoURL, params.PasswordCiphertext, params.StorageID, string(variablesJSON), string(secretFieldsJSON), params.Description, now, id)
 	if err != nil {
 		return Repository{}, err
 	}
@@ -162,6 +164,10 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 
 func (r Repository) Public() Repository {
 	public := r
+	public.Variables = map[string]string{}
+	for key, value := range r.Variables {
+		public.Variables[key] = value
+	}
 	for _, field := range public.SecretFields {
 		if _, ok := public.Variables[field]; ok {
 			public.Variables[field] = "********"
@@ -195,7 +201,7 @@ func scanRepository(scanner scanner) (Repository, error) {
 	var createdAt string
 	var updatedAt string
 
-	err := scanner.Scan(&item.ID, &item.Name, &item.Backend, &item.RepoURL, &item.PasswordCiphertext, &variablesJSON, &secretFieldsJSON, &item.Description, &createdAt, &updatedAt)
+	err := scanner.Scan(&item.ID, &item.Name, &item.Backend, &item.RepoURL, &item.PasswordCiphertext, &item.StorageID, &variablesJSON, &secretFieldsJSON, &item.Description, &createdAt, &updatedAt)
 	if err != nil {
 		return Repository{}, err
 	}

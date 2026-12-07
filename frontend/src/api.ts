@@ -98,6 +98,7 @@ export interface Repository {
   id: string
   name: string
   backend: string
+  storageId: string
   repoUrl: string
   variables: Record<string, string>
   secretFields: string[]
@@ -109,6 +110,7 @@ export interface Repository {
 export interface RepositoryInput {
   name: string
   backend: string
+  storageId: string
   repoUrl: string
   password: string
   variables: Record<string, string>
@@ -393,6 +395,42 @@ export async function createRepository(input: RepositoryInput): Promise<Reposito
 
 export async function updateRepository(id: string, input: RepositoryInput): Promise<Repository> {
   return request<Repository>(`/api/v1/repositories/${encodeURIComponent(id)}`, jsonInit('PUT', input))
+}
+
+export interface StorageProfile {
+  id: string
+  name: string
+  backend: string
+  variables: Record<string, string>
+  secretFields: string[]
+  description: string
+  repositoryCount: number
+  createdAt: string
+  updatedAt: string
+}
+
+export interface StorageInput {
+  name: string
+  backend: string
+  variables: Record<string, string>
+  description: string
+}
+
+export async function listStorages(): Promise<StorageProfile[]> {
+  const response = await request<{ items: StorageProfile[] }>('/api/v1/storages')
+  return response.items
+}
+
+export async function createStorage(input: StorageInput): Promise<StorageProfile> {
+  return request<StorageProfile>('/api/v1/storages', jsonInit('POST', input))
+}
+
+export async function updateStorage(id: string, input: StorageInput): Promise<StorageProfile> {
+  return request<StorageProfile>(`/api/v1/storages/${encodeURIComponent(id)}`, jsonInit('PUT', input))
+}
+
+export async function removeStorage(id: string): Promise<void> {
+  await request<{ deleted: boolean }>(`/api/v1/storages/${encodeURIComponent(id)}`, { method: 'DELETE' })
 }
 
 export async function removeRepository(id: string): Promise<void> {

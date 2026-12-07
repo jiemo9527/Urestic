@@ -30,6 +30,7 @@ import (
 	"github.com/urestic/urestic/backend/internal/scripts"
 	"github.com/urestic/urestic/backend/internal/secrets"
 	"github.com/urestic/urestic/backend/internal/settings"
+	"github.com/urestic/urestic/backend/internal/storage"
 )
 
 type server struct {
@@ -44,6 +45,7 @@ type server struct {
 	scripts   *scripts.Store
 	logins    *loginLimiter
 	insight   *insightCache
+	storages  *storage.Store
 	// insightBuild overrides the overview builder in tests.
 	insightBuild func(context.Context) (insightSummary, error)
 }
@@ -56,6 +58,7 @@ type loginRequest struct {
 type repositoryRequest struct {
 	Name        string            `json:"name"`
 	Backend     string            `json:"backend"`
+	StorageID   string            `json:"storageId"`
 	RepoURL     string            `json:"repoUrl"`
 	Password    string            `json:"password"`
 	Variables   map[string]string `json:"variables"`
@@ -96,6 +99,14 @@ type configExport struct {
 	// StaleHours carries freshness thresholds keyed by repository NAME so the
 	// importer can remap them to newly created repository IDs.
 	StaleHours *staleHoursExport `json:"staleHours,omitempty"`
+	Storages   []storageExport   `json:"storages,omitempty"`
+}
+
+type storageExport struct {
+	Name        string            `json:"name"`
+	Backend     string            `json:"backend"`
+	Variables   map[string]string `json:"variables"`
+	Description string            `json:"description"`
 }
 
 type staleHoursExport struct {
@@ -124,8 +135,11 @@ type notifyRef struct {
 }
 
 type repositoryExport struct {
-	Name        string            `json:"name"`
-	Backend     string            `json:"backend"`
+	Name    string `json:"name"`
+	Backend string `json:"backend"`
+	// StorageName links to Storages by name. Variables still carry the full
+	// effective credentials so older Urestic versions can import the pack.
+	StorageName string            `json:"storageName,omitempty"`
 	RepoURL     string            `json:"repoUrl"`
 	Password    string            `json:"password"`
 	Variables   map[string]string `json:"variables"`
@@ -181,8 +195,8 @@ type resticSnapshot struct {
 	Parent         string   `json:"parent"`
 }
 
-func NewRouter(cfg config.Config, repoStore *repositories.Store, notificationStore *notifications.Store, settingsStore *settings.Store, secretManager *secrets.Manager, authManager *auth.Manager, audit *applog.Store, scriptStore *scripts.Store) *gin.Engine {
-	s := server{cfg: cfg, repos: repoStore, notify: notificationStore, settings: settingsStore, secrets: secretManager, auth: authManager, deletions: newSnapshotDeletions(), audit: audit, scripts: scriptStore, logins: newLoginLimiter(), insight: newInsightCache()}
+func NewRouter(cfg config.Config, repoStore *repositories.Store, notificationStore *notifications.Store, settingsStore *settings.Store, secretManager *secrets.Manager, authManager *auth.Manager, audit *applog.Store, scriptStore *scripts.Store, storageStore *storage.Store) *gin.Engine {
+	s := server{cfg: cfg, repos: repoStore, notify: notificationStore, settings: settingsStore, secrets: secretManager, auth: authManager, deletions: newSnapshotDeletions(), audit: audit, scripts: scriptStore, logins: newLoginLimiter(), insight: newInsightCache(), storages: storageStore}
 	s.deletions.audit = audit
 	s.deletions.onChange = s.insight.forget
 	if cfg.WarmInsights {
@@ -221,6 +235,10 @@ func NewRouter(cfg config.Config, repoStore *repositories.Store, notificationSto
 		protected.POST("/repositories", s.createRepository)
 		protected.PUT("/repositories/:id", s.updateRepository)
 		protected.DELETE("/repositories/:id", s.deleteRepository)
+		protected.GET("/storages", s.listStorages)
+		protected.POST("/storages", s.createStorage)
+		protected.PUT("/storages/:id", s.updateStorage)
+		protected.DELETE("/storages/:id", s.deleteStorage)
 		protected.POST("/scripts/generate", s.generateScript)
 		protected.GET("/scripts", s.listScripts)
 		protected.POST("/scripts", s.generateScript)
@@ -551,7 +569,7 @@ func (s server) createRepository(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON request body.")
 		return
 	}
-	params, code, message := s.repositoryParams(request)
+	params, code, message := s.repositoryParams(c.Request.Context(), request)
 	if code != "" {
 		fail(c, http.StatusBadRequest, code, message)
 		return
@@ -559,6 +577,10 @@ func (s server) createRepository(c *gin.Context) {
 	item, err := s.repos.Create(c.Request.Context(), params)
 	if err != nil {
 		s.handleRepositoryError(c, err)
+		return
+	}
+	if item, err = s.normalizeRepositoryStorage(c.Request.Context(), item); err != nil {
+		fail(c, http.StatusInternalServerError, "STORAGE_MIGRATION_FAILED", "仓库凭证迁移到存储对象失败。")
 		return
 	}
 	s.insight.forget(item.ID)
@@ -579,7 +601,7 @@ func (s server) updateRepository(c *gin.Context) {
 		return
 	}
 	setAuditTarget(c, existing.ID, existing.Name)
-	params, code, message := s.buildRepositoryParams(request, &existing)
+	params, code, message := s.buildRepositoryParams(ctx, request, &existing)
 	if code != "" {
 		fail(c, http.StatusBadRequest, code, message)
 		return
@@ -587,6 +609,10 @@ func (s server) updateRepository(c *gin.Context) {
 	item, err := s.repos.Update(ctx, existing.ID, params)
 	if err != nil {
 		s.handleRepositoryError(c, err)
+		return
+	}
+	if item, err = s.normalizeRepositoryStorage(ctx, item); err != nil {
+		fail(c, http.StatusInternalServerError, "STORAGE_MIGRATION_FAILED", "仓库凭证迁移到存储对象失败。")
 		return
 	}
 	s.insight.forget(item.ID)
@@ -632,7 +658,7 @@ func (s server) generateScript(c *gin.Context) {
 	inline := strings.EqualFold(strings.TrimSpace(request.SecretMode), "inline")
 	variables := map[string]string{}
 	if inline {
-		variables, err = s.decryptVariables(repository)
+		variables, err = s.decryptVariables(c.Request.Context(), repository)
 		if err != nil {
 			fail(c, http.StatusInternalServerError, "SECRET_DECRYPT_FAILED", err.Error())
 			return
@@ -644,8 +670,10 @@ func (s server) generateScript(c *gin.Context) {
 		}
 		request.ResticPassword = password
 	} else {
-		for key, value := range repository.Variables {
-			variables[key] = value
+		variables, err = s.maskedVariables(c.Request.Context(), repository)
+		if err != nil {
+			fail(c, http.StatusInternalServerError, "SECRET_DECRYPT_FAILED", err.Error())
+			return
 		}
 	}
 	repository.Variables = variables
@@ -869,6 +897,11 @@ func (s server) exportConfig(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, "CONFIG_EXPORT_FAILED", "仓库配置读取失败。")
 		return
 	}
+	storagesExport, storageNames, err := s.exportStorages(c.Request.Context())
+	if err != nil {
+		fail(c, http.StatusInternalServerError, "CONFIG_EXPORT_FAILED", "存储对象读取失败。")
+		return
+	}
 	repositoriesExport := []repositoryExport{}
 	for _, item := range items {
 		repository, err := s.repos.GetPrivate(c.Request.Context(), item.ID)
@@ -881,7 +914,7 @@ func (s server) exportConfig(c *gin.Context) {
 			fail(c, http.StatusInternalServerError, "CONFIG_EXPORT_FAILED", "仓库密码解密失败。")
 			return
 		}
-		variables, err := s.decryptVariables(repository)
+		variables, err := s.decryptVariables(c.Request.Context(), repository)
 		if err != nil {
 			fail(c, http.StatusInternalServerError, "CONFIG_EXPORT_FAILED", err.Error())
 			return
@@ -889,6 +922,7 @@ func (s server) exportConfig(c *gin.Context) {
 		repositoriesExport = append(repositoriesExport, repositoryExport{
 			Name:        repository.Name,
 			Backend:     repository.Backend,
+			StorageName: storageNames[repository.StorageID],
 			RepoURL:     repository.RepoURL,
 			Password:    password,
 			Variables:   variables,
@@ -949,6 +983,7 @@ func (s server) exportConfig(c *gin.Context) {
 		Scripts:          scriptsPayload,
 		Client:           request.Client,
 		StaleHours:       s.exportStaleHours(c.Request.Context(), items),
+		Storages:         storagesExport,
 	}
 	pack, err := encryptRecoveryPack(payload, request.Password)
 	if err != nil {
@@ -1001,16 +1036,27 @@ func (s server) importConfig(c *gin.Context) {
 		}
 	}
 	desiredRepositories := map[string]struct{}{}
+	storageIDs, storagesRestored, _, err := s.restoreStorages(c.Request.Context(), request.Storages, restoreMode)
+	if err != nil {
+		fail(c, http.StatusBadRequest, "CONFIG_IMPORT_FAILED", "存储对象恢复失败："+err.Error())
+		return
+	}
 
 	for _, item := range request.Repositories {
-		params, code, message := s.repositoryParams(repositoryRequest{
+		repoRequest := repositoryRequest{
 			Name:        item.Name,
 			Backend:     item.Backend,
 			RepoURL:     item.RepoURL,
 			Password:    item.Password,
 			Variables:   item.Variables,
 			Description: item.Description,
-		})
+		}
+		// Packs with storages link by name; older packs carry inline
+		// credentials and are migrated into storage objects below.
+		if id, ok := storageIDs[item.StorageName]; ok && item.StorageName != "" {
+			repoRequest.StorageID = id
+		}
+		params, code, message := s.repositoryParams(c.Request.Context(), repoRequest)
 		if code != "" {
 			fail(c, http.StatusBadRequest, code, message)
 			return
@@ -1046,6 +1092,17 @@ func (s server) importConfig(c *gin.Context) {
 				return
 			}
 			repositoriesDeleted++
+		}
+	}
+	if err := s.migrateRepositoryStorage(c.Request.Context()); err != nil {
+		fail(c, http.StatusInternalServerError, "STORAGE_MIGRATION_FAILED", "仓库凭证迁移到存储对象失败。")
+		return
+	}
+	storagesDeleted := 0
+	if restoreMode && len(request.Storages) > 0 {
+		if storagesDeleted, err = s.pruneStorages(c.Request.Context(), storageIDs); err != nil {
+			fail(c, http.StatusInternalServerError, "CONFIG_IMPORT_FAILED", "存储对象清理失败。")
+			return
 		}
 	}
 
@@ -1142,9 +1199,13 @@ func (s server) importConfig(c *gin.Context) {
 		"rclone_restored", strconv.FormatBool(rcloneConfigRestored),
 		"rclone_removed", strconv.FormatBool(rcloneConfigRemoved),
 		"scripts_restored", strconv.Itoa(scriptsRestored),
+		"storages_restored", strconv.Itoa(storagesRestored),
+		"storages_deleted", strconv.Itoa(storagesDeleted),
 	)
 
 	response := gin.H{
+		"storagesRestored":         storagesRestored,
+		"storagesDeleted":          storagesDeleted,
 		"repositoriesCreated":      repositoriesCreated,
 		"repositoriesUpdated":      repositoriesUpdated,
 		"repositoriesDeleted":      repositoriesDeleted,
@@ -1237,29 +1298,26 @@ func (s server) changePassword(c *gin.Context) {
 	ok(c, gin.H{"changed": true})
 }
 
-func (s server) repositoryParams(request repositoryRequest) (repositories.Params, string, string) {
-	return s.buildRepositoryParams(request, nil)
+func (s server) repositoryParams(ctx context.Context, request repositoryRequest) (repositories.Params, string, string) {
+	return s.buildRepositoryParams(ctx, request, nil)
 }
 
-func (s server) buildRepositoryParams(request repositoryRequest, existing *repositories.Repository) (repositories.Params, string, string) {
+// buildRepositoryParams validates a repository. R2/B2/S3 repositories take
+// their account credentials from a storage object (storageId) and keep only
+// bucket/prefix themselves. Requests without storageId but with inline
+// credentials (old API callers, old recovery packs) are accepted and are
+// normalized into a storage object right after saving.
+func (s server) buildRepositoryParams(ctx context.Context, request repositoryRequest, existing *repositories.Repository) (repositories.Params, string, string) {
 	backend := strings.TrimSpace(request.Backend)
 	variables := normalizeVariables(request.Variables)
-	secretFields := repositorySecretFields(backend)
-	keepCredentials := existing != nil && existing.Backend == backend
-	if existing != nil && !keepCredentials {
-		for key := range variables {
-			if !strings.HasPrefix(key, backend+"_") || !defaultVariableAllowed(key) {
-				delete(variables, key)
-			}
-		}
-	}
+	sameBackend := existing != nil && existing.Backend == backend
 	params := repositories.Params{
-		Name:         strings.TrimSpace(request.Name),
-		Backend:      backend,
-		RepoURL:      strings.TrimSpace(request.RepoURL),
-		Variables:    variables,
-		SecretFields: secretFields,
-		Description:  strings.TrimSpace(request.Description),
+		Name:        strings.TrimSpace(request.Name),
+		Backend:     backend,
+		RepoURL:     strings.TrimSpace(request.RepoURL),
+		StorageID:   strings.TrimSpace(request.StorageID),
+		Variables:   map[string]string{},
+		Description: strings.TrimSpace(request.Description),
 	}
 	if params.Name == "" || len(params.Name) > 80 {
 		return params, "INVALID_REPOSITORY_NAME", "仓库名称不能为空且最多 80 个字符。"
@@ -1271,7 +1329,7 @@ func (s server) buildRepositoryParams(request repositoryRequest, existing *repos
 		return params, "INVALID_REPOSITORY_URL", "Repository URL 不能为空。"
 	}
 	if request.Password == "" {
-		if !keepCredentials {
+		if !sameBackend {
 			return params, "INVALID_REPOSITORY_PASSWORD", "restic 仓库密码不能为空。"
 		}
 		params.PasswordCiphertext = existing.PasswordCiphertext
@@ -1282,21 +1340,67 @@ func (s server) buildRepositoryParams(request repositoryRequest, existing *repos
 		}
 		params.PasswordCiphertext = password
 	}
-	for _, field := range secretFields {
+	if !storage.Supported(backend) {
+		params.StorageID = ""
+		params.SecretFields = []string{}
+		return params, "", ""
+	}
+	for _, field := range storage.RepositoryFields(backend) {
+		if value := variables[field]; value != "" {
+			params.Variables[field] = value
+		}
+	}
+	if params.StorageID != "" {
+		if s.storages == nil {
+			return params, "STORAGE_NOT_FOUND", "存储对象不存在。"
+		}
+		item, err := s.storages.Get(ctx, params.StorageID)
+		if err != nil {
+			return params, "STORAGE_NOT_FOUND", "所选存储对象不存在。"
+		}
+		if item.Backend != backend {
+			return params, "STORAGE_BACKEND_MISMATCH", "所选存储对象类型与仓库类型不一致。"
+		}
+		params.SecretFields = []string{}
+		return params, "", ""
+	}
+	// Legacy inline credentials: keep the old encrypt-in-repository format; the
+	// caller migrates it into a storage object after saving.
+	inline := false
+	for _, field := range storage.AccountFields(backend) {
 		value := variables[field]
 		if value == "" || value == "********" {
-			delete(variables, field)
-			if keepCredentials && existing.Variables[field] != "" && existing.Variables[field] != "********" {
-				variables[field] = existing.Variables[field]
+			if sameBackend && existing.StorageID == "" && existing.Variables[field] != "" && existing.Variables[field] != "********" {
+				params.Variables[field] = existing.Variables[field]
+				inline = true
 			}
 			continue
 		}
-		encrypted, err := s.secrets.Encrypt(value)
-		if err != nil {
-			return params, "SECRET_ENCRYPT_FAILED", "后端 secret 加密失败。"
+		inline = true
+		if storage.IsSecretField(backend, field) {
+			encrypted, err := s.secrets.Encrypt(value)
+			if err != nil {
+				return params, "SECRET_ENCRYPT_FAILED", "后端 secret 加密失败。"
+			}
+			value = encrypted
 		}
-		params.Variables[field] = encrypted
+		params.Variables[field] = value
 	}
+	if !inline {
+		if sameBackend && existing.StorageID != "" {
+			params.StorageID = existing.StorageID
+			params.SecretFields = []string{}
+			return params, "", ""
+		}
+		if sameBackend {
+			// Legacy repository saved without any account credentials (e.g.
+			// relying on the host environment): editing other fields keeps it.
+			params.SecretFields = repositorySecretFields(backend)
+			return params, "", ""
+		}
+		return params, "STORAGE_REQUIRED", "请选择存储对象（先在“存储对象”中添加云存储凭证）。"
+	}
+	params.SecretFields = repositorySecretFields(backend)
 	return params, "", ""
 }
 
@@ -1392,31 +1496,11 @@ func (s server) resticAccess(ctx context.Context, repository repositories.Reposi
 	if err != nil {
 		return "", nil, errors.New("仓库密码解密失败")
 	}
-	variables, err := s.decryptVariables(repository)
+	variables, err := s.decryptVariables(ctx, repository)
 	if err != nil {
 		return "", nil, err
 	}
 	return scriptgen.RepositoryURL(repository, variables), resticEnv(s.cfg, password, variables), nil
-}
-
-func (s server) decryptVariables(repository repositories.Repository) (map[string]string, error) {
-	variables := map[string]string{}
-	secretSet := map[string]struct{}{}
-	for _, field := range repository.SecretFields {
-		secretSet[field] = struct{}{}
-	}
-	for key, value := range repository.Variables {
-		if _, secret := secretSet[key]; secret && value != "" {
-			decrypted, err := s.secrets.Decrypt(value)
-			if err != nil {
-				return nil, errors.New("仓库 secret 解密失败")
-			}
-			variables[key] = decrypted
-			continue
-		}
-		variables[key] = value
-	}
-	return variables, nil
 }
 
 func (s server) scriptNotificationChannels(ctx context.Context, inline bool, selectedIDs []string) ([]scriptgen.NotifyChannel, error) {

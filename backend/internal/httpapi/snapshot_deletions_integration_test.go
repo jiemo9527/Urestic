@@ -21,6 +21,7 @@ import (
 	"github.com/urestic/urestic/backend/internal/scripts"
 	"github.com/urestic/urestic/backend/internal/secrets"
 	"github.com/urestic/urestic/backend/internal/settings"
+	"github.com/urestic/urestic/backend/internal/storage"
 )
 
 // Uses a disposable local restic repository; never touches cloud credentials or production data.
@@ -140,7 +141,7 @@ func TestSnapshotDeletionHTTPWithRealRestic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	protected := NewRouter(cfg, store, notifications.NewStore(database), settings.NewStore(database), secretManager, authManager, applog.NewStore(database), scripts.NewStore(database, secretManager))
+	protected := NewRouter(cfg, store, notifications.NewStore(database), settings.NewStore(database), secretManager, authManager, applog.NewStore(database), scripts.NewStore(database, secretManager), storage.NewStore(database))
 	for _, path := range []string{"/api/v1/snapshots/delete", "/api/v1/snapshot-deletions/" + job.ID} {
 		method := "GET"
 		if path == "/api/v1/snapshots/delete" {

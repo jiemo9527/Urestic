@@ -626,3 +626,6 @@ button.danger { color: #ef4444; border-color: #ef444466; }
 .repo-usage div { display: flex; justify-content: space-between; gap: 8px; }
 .repo-usage dt { color: var(--text-muted); }
 .repo-usage dd { margin: 0; font-weight: 700; font-variant-numeric: tabular-nums; text-align: right; }
+
+.link-button { padding: 0; border: 0; background: none; color: var(--accent, #60a5fa); font: inherit; text-decoration: underline; cursor: pointer; }
+.repo-storage { margin: 4px 0 0; font-size: 0.85rem; }
